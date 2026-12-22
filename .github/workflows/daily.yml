@@ -1,0 +1,49 @@
+name: Daily OppTracker Run
+
+on:
+  schedule:
+    # 02:00 UTC = 07:00 Pakistan time
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  run-daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      RENDER_URL: ${{ secrets.RENDER_URL }}
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+    steps:
+      - name: Wake service and trigger daily run (retry up to 3 minutes)
+        run: |
+          set -e
+          for i in $(seq 1 18); do
+            STATUS=$(curl -s -o /tmp/start.json -w "%{http_code}" \
+              -X POST \
+              -H "X-Cron-Secret: $CRON_SECRET" \
+              "$RENDER_URL/internal/daily" || true)
+            echo "Attempt $i: HTTP $STATUS"
+            if [ "$STATUS" = "202" ] || [ "$STATUS" = "409" ]; then
+              cat /tmp/start.json
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Failed to trigger daily run after 3 minutes."
+          exit 1
+
+      - name: Poll status every minute until finished (keeps free Render awake)
+        run: |
+          set -e
+          for i in $(seq 1 30); do
+            BODY=$(curl -sf -H "X-Cron-Secret: $CRON_SECRET" "$RENDER_URL/internal/daily/status")
+            echo "Poll $i: $BODY"
+            STATE=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['data']['status'])" "$BODY")
+            if [ "$STATE" = "finished" ] || [ "$STATE" = "dead" ] || [ "$STATE" = "idle" ]; then
+              echo "Daily run ended with state: $STATE"
+              exit 0
+            fi
+            sleep 60
+          done
+          echo "Timed out waiting for daily run."
+          exit 1
