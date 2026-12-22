@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
-from app.routes import auth, health
+from app.routes import auth, health, opportunities, profile
 
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
@@ -22,6 +22,8 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(profile.router)
+    app.include_router(opportunities.router)
 
     if FRONTEND_DIST.exists():
         assets_dir = FRONTEND_DIST / "assets"
