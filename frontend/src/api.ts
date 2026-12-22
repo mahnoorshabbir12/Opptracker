@@ -1,0 +1,117 @@
+export interface Profile {
+  id: string;
+  degree: string;
+  semester: number;
+  cgpa: number | null;
+  nationality: string;
+  skills: string[];
+  interests: string[];
+  target_countries: string[];
+  documents_ready: string[];
+  updated_at?: string | null;
+}
+
+export interface Opportunity {
+  id: string;
+  url: string;
+  title: string;
+  type: string;
+  deadline: string | null;
+  days_left: number | null;
+  eligibility: Record<string, unknown>;
+  required_docs: string[];
+  missing_docs: string[];
+  fit: number | null;
+  score: number | null;
+  urgency: string | null;
+  status: "new" | "needs_review" | "accepted" | "skipped" | "closed";
+  updated_at?: string | null;
+}
+
+export interface ProposedEvent {
+  summary: string;
+  date: string;
+  offset_days: number;
+  description?: string;
+}
+
+export interface ActionItem {
+  id: string;
+  opportunity_id: string;
+  opportunity_title?: string | null;
+  opportunity_url?: string | null;
+  proposed_events: ProposedEvent[];
+  note: string;
+  state: "pending" | "approved" | "edited" | "rejected";
+  thread_id?: string | null;
+  calendar_event_ids: string[];
+  updated_at?: string | null;
+}
+
+async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const res = await fetch(path, {
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+    ...options,
+  });
+
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { detail?: string; error?: string };
+      message = body.detail || body.error || message;
+    } catch {
+      // keep default message
+    }
+    throw new Error(message);
+  }
+
+  const json = (await res.json()) as { data: T };
+  return json.data;
+}
+
+export const api = {
+  authStatus: () => apiRequest<{ authenticated: boolean }>("/api/auth-status"),
+  login: (password: string) =>
+    apiRequest<{ authenticated: boolean }>("/api/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  logout: () => apiRequest<{ authenticated: boolean }>("/api/logout", { method: "POST" }),
+
+  getProfile: () => apiRequest<Profile>("/api/profile"),
+  updateProfile: (payload: Omit<Profile, "id" | "updated_at">) =>
+    apiRequest<Profile>("/api/profile", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  listOpportunities: () =>
+    apiRequest<{ items: Opportunity[]; last_run_at: string | null }>("/api/opportunities"),
+  addOpportunity: (payload: { url?: string; text?: string }) =>
+    apiRequest<Opportunity>("/api/opportunities", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  patchOpportunity: (
+    id: string,
+    payload: { status?: Opportunity["status"]; deadline?: string; clear_deadline?: boolean }
+  ) =>
+    apiRequest<Opportunity>(`/api/opportunities/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  listActions: () => apiRequest<{ items: ActionItem[] }>("/api/actions"),
+  decideAction: (
+    id: string,
+    payload: { decision: "approve" | "edit" | "reject"; note?: string }
+  ) =>
+    apiRequest<ActionItem>(`/api/actions/${id}/decision`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+};
