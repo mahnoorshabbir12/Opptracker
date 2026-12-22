@@ -202,5 +202,10 @@ def patch_opportunity(
         opp.status = evaluated["status"]
 
     db.commit()
+    if payload.status == "accepted" and opp.deadline is not None:
+        from app.routes.actions import ensure_pending_action_for_opportunity
+
+        ensure_pending_action_for_opportunity(db, opp)
+        db.commit()
     db.refresh(opp)
     return {"data": _opp_to_response(opp, profile).model_dump(mode="json")}
