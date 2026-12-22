@@ -1,7 +1,10 @@
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
 from app.auth import SESSION_COOKIE_NAME
+from app.config import Settings, get_settings
+from app.main import create_app
 from app.models import Action, Opportunity, Profile, RunLog
 
 
@@ -140,3 +143,141 @@ def test_profile_action_and_run_log_roundtrip(db_session):
     assert db_session.query(Opportunity).count() == 1
     assert db_session.query(Action).count() == 1
     assert db_session.query(RunLog).count() == 1
+
+
+def test_render_uses_cf_connecting_ip_for_rate_limit(client, monkeypatch):
+    monkeypatch.setenv("RENDER", "true")
+    get_settings.cache_clear()
+
+    # Rotating X-Forwarded-For must NOT bypass rate limiting when CF-Connecting-IP is constant.
+    for attempt in range(5):
+        res = client.post(
+            "/api/login",
+            json={"password": "wrong"},
+            headers={
+                "CF-Connecting-IP": "203.0.113.10",
+                "X-Forwarded-For": f"10.0.0.{attempt}, 198.51.100.{attempt}",
+            },
+        )
+        assert res.status_code == 401
+
+    blocked = client.post(
+        "/api/login",
+        json={"password": "test-secret-pass"},
+        headers={
+            "CF-Connecting-IP": "203.0.113.10",
+            "X-Forwarded-For": "10.0.0.99, 198.51.100.99",
+        },
+    )
+    assert blocked.status_code == 429
+
+    # A different CF-Connecting-IP is tracked independently.
+    other_ip = client.post(
+        "/api/login",
+        json={"password": "test-secret-pass"},
+        headers={"CF-Connecting-IP": "198.51.100.7"},
+    )
+    assert other_ip.status_code == 200
+    get_settings.cache_clear()
+
+
+def test_non_render_ignores_forwarded_headers_and_uses_direct_client(client, monkeypatch):
+    monkeypatch.delenv("RENDER", raising=False)
+    get_settings.cache_clear()
+
+    # Rotating CF-Connecting-IP and X-Forwarded-For must NOT bypass rate limiting outside Render.
+    for attempt in range(5):
+        res = client.post(
+            "/api/login",
+            json={"password": "wrong"},
+            headers={
+                "CF-Connecting-IP": f"203.0.113.{attempt}",
+                "X-Forwarded-For": f"10.0.0.{attempt}, 198.51.100.{attempt}",
+            },
+        )
+        assert res.status_code == 401
+
+    blocked = client.post(
+        "/api/login",
+        json={"password": "test-secret-pass"},
+        headers={
+            "CF-Connecting-IP": "203.0.113.200",
+            "X-Forwarded-For": "198.51.100.200",
+        },
+    )
+    assert blocked.status_code == 429
+
+
+def test_failed_login_logs_ip_headers(client, caplog, monkeypatch):
+    monkeypatch.setenv("RENDER", "true")
+    get_settings.cache_clear()
+
+    with caplog.at_level("WARNING", logger="app.routes.auth"):
+        res = client.post(
+            "/api/login",
+            json={"password": "wrong"},
+            headers={
+                "CF-Connecting-IP": "203.0.113.42",
+                "X-Forwarded-For": "1.2.3.4, 203.0.113.42",
+            },
+        )
+    assert res.status_code == 401
+    assert "cf_connecting_ip='203.0.113.42'" in caplog.text
+    assert "x_forwarded_for='1.2.3.4, 203.0.113.42'" in caplog.text
+    get_settings.cache_clear()
+
+
+def test_render_startup_cannot_skip_secret_validation_when_env_unset(monkeypatch):
+    # Even if ENVIRONMENT is completely unset, RENDER=true must trigger validation.
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+    monkeypatch.delenv("SESSION_SECRET", raising=False)
+    monkeypatch.delenv("CRON_SECRET", raising=False)
+    get_settings.cache_clear()
+
+    with pytest.raises(RuntimeError, match="APP_PASSWORD, SESSION_SECRET, CRON_SECRET"):
+        with TestClient(create_app()):
+            pass
+
+    get_settings.cache_clear()
+
+
+def test_production_startup_rejects_default_and_empty_secrets(monkeypatch):
+    # Default placeholders in production must abort startup
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("APP_PASSWORD", "change-me-in-env")
+    monkeypatch.setenv("SESSION_SECRET", "change-me-to-a-long-random-secret")
+    monkeypatch.setenv("CRON_SECRET", "change-me-to-another-long-random-secret")
+    get_settings.cache_clear()
+
+    with pytest.raises(RuntimeError, match="APP_PASSWORD, SESSION_SECRET, CRON_SECRET"):
+        with TestClient(create_app()):
+            pass
+
+    # Empty strings in production must also abort startup
+    monkeypatch.setenv("APP_PASSWORD", "")
+    monkeypatch.setenv("SESSION_SECRET", "   ")
+    monkeypatch.setenv("CRON_SECRET", "real-cron-value-987654321")
+    get_settings.cache_clear()
+
+    with pytest.raises(RuntimeError, match="APP_PASSWORD, SESSION_SECRET"):
+        with TestClient(create_app()):
+            pass
+
+    # Real non-placeholder secrets allow production startup
+    monkeypatch.setenv("APP_PASSWORD", "s3cure-student-pass-42")
+    monkeypatch.setenv("SESSION_SECRET", "f8a7c9e2b4d60123456789abcdef0123")
+    monkeypatch.setenv("CRON_SECRET", "9d8c7b6a5e4f3210fedcba9876543210")
+    get_settings.cache_clear()
+
+    with TestClient(create_app()):
+        pass
+
+    get_settings.cache_clear()
+
+
+def test_development_startup_allows_default_secrets():
+    cfg = Settings(environment="development")
+    cfg.validate_for_startup()  # should not raise
+

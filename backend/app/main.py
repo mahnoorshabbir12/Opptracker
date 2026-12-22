@@ -1,16 +1,24 @@
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.config import get_settings
 from app.routes import auth, health
 
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    get_settings().validate_for_startup()
+    yield
+
+
 def create_app() -> FastAPI:
-    app = FastAPI(title="OppTracker API", version="0.1.0")
+    app = FastAPI(title="OppTracker API", version="0.1.0", lifespan=lifespan)
 
     app.include_router(health.router)
     app.include_router(auth.router)

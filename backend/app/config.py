@@ -1,6 +1,26 @@
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_PLACEHOLDER_MARKERS = (
+    "change-me",
+    "changeme",
+    "replace-me",
+    "placeholder",
+    "your-",
+    "example",
+    "todo",
+    "default",
+)
+
+
+def _is_missing_or_placeholder(value: str | None) -> bool:
+    if value is None:
+        return True
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return True
+    return any(marker in cleaned for marker in _PLACEHOLDER_MARKERS)
+
 
 class Settings(BaseSettings):
     """Typed application settings loaded from environment variables / .env."""
@@ -28,10 +48,41 @@ class Settings(BaseSettings):
 
     # Runtime settings
     environment: str = "development"
+    render: str = ""  # Automatically set to "true" by Render
     cookie_secure: bool = True
     session_max_age_seconds: int = 60 * 60 * 24 * 7  # 7 days
     login_rate_limit_max_attempts: int = 5
     login_rate_limit_window_seconds: int = 60 * 15  # 15 minutes
+
+    @property
+    def is_render(self) -> bool:
+        return self.render.strip().lower() in {"1", "true", "yes"}
+
+    @property
+    def is_production(self) -> bool:
+        # Treating Render as production ensures startup validation can't be bypassed
+        # just because ENVIRONMENT is unset or left at its default.
+        return self.is_render or self.environment.strip().lower() in {"prod", "production"}
+
+    def validate_for_startup(self) -> None:
+        """Fail fast at startup if required production secrets are missing or placeholders."""
+        if not self.is_production:
+            return
+
+        invalid: list[str] = []
+        for env_name, value in (
+            ("APP_PASSWORD", self.app_password),
+            ("SESSION_SECRET", self.session_secret),
+            ("CRON_SECRET", self.cron_secret),
+        ):
+            if _is_missing_or_placeholder(value):
+                invalid.append(env_name)
+
+        if invalid:
+            joined = ", ".join(invalid)
+            raise RuntimeError(
+                f"Startup aborted: missing or placeholder production secret(s): {joined}"
+            )
 
     @property
     def normalized_database_url(self) -> str:

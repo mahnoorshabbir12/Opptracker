@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
@@ -12,6 +14,7 @@ from app.auth import (
 )
 from app.config import get_settings
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["auth"])
 
 
@@ -22,7 +25,7 @@ class LoginRequest(BaseModel):
 @router.post("/login")
 def login(payload: LoginRequest, request: Request, response: Response) -> dict:
     settings = get_settings()
-    client_ip = get_client_ip(request)
+    client_ip = get_client_ip(request, settings)
 
     login_rate_limiter.max_attempts = settings.login_rate_limit_max_attempts
     login_rate_limiter.window_seconds = settings.login_rate_limit_window_seconds
@@ -37,6 +40,13 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict:
 
     if not verify_password(payload.password, settings.app_password):
         login_rate_limiter.record_failure(client_ip)
+        # TEMPORARY: remove after verifying client IP headers on Render after deploy.
+        logger.warning(
+            "Failed login attempt client_ip=%r cf_connecting_ip=%r x_forwarded_for=%r",
+            client_ip,
+            request.headers.get("cf-connecting-ip"),
+            request.headers.get("x-forwarded-for"),
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid password",

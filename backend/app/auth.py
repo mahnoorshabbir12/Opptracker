@@ -52,11 +52,19 @@ class LoginRateLimiter:
 login_rate_limiter = LoginRateLimiter()
 
 
-def get_client_ip(request: Request) -> str:
-    """Read client IP, respecting X-Forwarded-For set by Render's proxy."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+def get_client_ip(request: Request, settings: Settings | None = None) -> str:
+    """Read client IP safely.
+
+    - On Render (behind Cloudflare), trust `CF-Connecting-IP` because Cloudflare
+      sets it to the real connecting client IP.
+    - Outside Render (local dev/tests), use the direct TCP connection address
+      (`request.client.host`) and ignore forwarded headers completely.
+    """
+    cfg = settings or get_settings()
+    if cfg.is_render:
+        cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+        if cf_ip:
+            return cf_ip
     return request.client.host if request.client else "unknown"
 
 
