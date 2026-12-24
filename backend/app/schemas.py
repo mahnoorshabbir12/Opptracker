@@ -55,6 +55,11 @@ class EligibilityRules(BaseModel):
     country: str | None = None
     notes: str | None = None
 
+    @field_validator("degrees", "nationalities", mode="before")
+    @classmethod
+    def _none_to_list(cls, v: Any) -> Any:
+        return [] if v is None else v
+
 
 class ExtractedOpportunity(BaseModel):
     """Structured output schema validated from Groq JSON responses."""
@@ -66,6 +71,11 @@ class ExtractedOpportunity(BaseModel):
     required_docs: list[str] = Field(default_factory=list)
     skills_interests: list[str] = Field(default_factory=list)
     url: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("required_docs", "skills_interests", mode="before")
+    @classmethod
+    def _none_to_empty_list(cls, v: Any) -> Any:
+        return [] if v is None else v
 
     @field_validator("title", "url")
     @classmethod

@@ -1,5 +1,6 @@
 """LangGraph coordinator with interrupt()-based approval pause and resume."""
 
+from contextlib import contextmanager
 from typing import Any, TypedDict
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -22,7 +23,6 @@ class ApprovalState(TypedDict, total=False):
 
 
 def _prepare_action_node(state: ApprovalState) -> dict[str, Any]:
-    # Proposed events and note are prepared prior to pausing for human review.
     return {
         "proposed_events": list(state.get("proposed_events") or []),
         "note": state.get("note") or "",
@@ -51,22 +51,39 @@ def _approval_interrupt_node(state: ApprovalState) -> dict[str, Any]:
 
 
 _MEMORY_CHECKPOINTER = InMemorySaver()
+_PG_SETUP_DONE = False
 
 
-def _get_checkpointer():
+@contextmanager
+def _open_checkpointer(explicit_checkpointer=None):
+    """Yield an active BaseCheckpointSaver.
+
+    In `langgraph-checkpoint-postgres` 3.x, `PostgresSaver.from_conn_string()` is a
+    context manager that must be entered before compiling/invoking the graph.
+    """
+    global _PG_SETUP_DONE
+    if explicit_checkpointer is not None:
+        yield explicit_checkpointer
+        return
+
     settings = get_settings()
     url = settings.normalized_database_url
     if url.startswith("postgresql"):
         try:
             from langgraph.checkpoint.postgres import PostgresSaver
-
-            # Normalize back to plain libpq URI for psycopg
-            pg_uri = url.replace("postgresql+psycopg://", "postgresql://", 1)
-            saver = PostgresSaver.from_conn_string(pg_uri)
-            return saver
         except ImportError:
-            return _MEMORY_CHECKPOINTER
-    return _MEMORY_CHECKPOINTER
+            yield _MEMORY_CHECKPOINTER
+            return
+
+        pg_uri = url.replace("postgresql+psycopg://", "postgresql://", 1)
+        with PostgresSaver.from_conn_string(pg_uri) as saver:
+            if not _PG_SETUP_DONE:
+                saver.setup()
+                _PG_SETUP_DONE = True
+            yield saver
+        return
+
+    yield _MEMORY_CHECKPOINTER
 
 
 def build_approval_graph(checkpointer=None):
@@ -76,7 +93,7 @@ def build_approval_graph(checkpointer=None):
     builder.add_edge(START, "prepare_action")
     builder.add_edge("prepare_action", "approval")
     builder.add_edge("approval", END)
-    return builder.compile(checkpointer=checkpointer or _get_checkpointer())
+    return builder.compile(checkpointer=checkpointer or _MEMORY_CHECKPOINTER)
 
 
 def start_approval_thread(
@@ -91,20 +108,21 @@ def start_approval_thread(
     note: str,
     checkpointer=None,
 ) -> dict[str, Any]:
-    graph = build_approval_graph(checkpointer=checkpointer)
     config = {"configurable": {"thread_id": thread_id}}
-    return graph.invoke(
-        {
-            "action_id": action_id,
-            "opportunity_id": opportunity_id,
-            "title": title,
-            "url": url,
-            "deadline": deadline,
-            "proposed_events": proposed_events,
-            "note": note,
-        },
-        config=config,
-    )
+    with _open_checkpointer(checkpointer) as saver:
+        graph = build_approval_graph(checkpointer=saver)
+        return graph.invoke(
+            {
+                "action_id": action_id,
+                "opportunity_id": opportunity_id,
+                "title": title,
+                "url": url,
+                "deadline": deadline,
+                "proposed_events": proposed_events,
+                "note": note,
+            },
+            config=config,
+        )
 
 
 def resume_approval_thread(
@@ -115,11 +133,12 @@ def resume_approval_thread(
     proposed_events: list[dict[str, Any]] | None = None,
     checkpointer=None,
 ) -> dict[str, Any]:
-    graph = build_approval_graph(checkpointer=checkpointer)
     config = {"configurable": {"thread_id": thread_id}}
     payload: dict[str, Any] = {"decision": decision}
     if note is not None:
         payload["note"] = note
     if proposed_events is not None:
         payload["proposed_events"] = proposed_events
-    return graph.invoke(Command(resume=payload), config=config)
+    with _open_checkpointer(checkpointer) as saver:
+        graph = build_approval_graph(checkpointer=saver)
+        return graph.invoke(Command(resume=payload), config=config)
