@@ -38,6 +38,28 @@ def check_readiness(required_docs: list[str], documents_ready: list[str]) -> lis
     return missing
 
 
+_DEGREE_EQUIVALENTS: tuple[set[str], ...] = (
+    {"bs", "b.s.", "bsc", "b.sc.", "bachelor", "bachelor's", "bachelors", "undergraduate", "undergrad"},
+    {"ms", "m.s.", "msc", "m.sc.", "master", "master's", "masters", "graduate", "postgraduate"},
+    {"phd", "ph.d.", "doctorate", "doctoral"},
+)
+
+
+def _degrees_match(student_degree: str, allowed_degree: str) -> bool:
+    s = _norm(student_degree)
+    a = _norm(allowed_degree)
+    if not s or not a:
+        return False
+    if a in s or s in a:
+        return True
+    for group in _DEGREE_EQUIVALENTS:
+        s_has = any(token in s.split() or token in s for token in group)
+        a_has = any(token in a.split() or token in a for token in group)
+        if s_has and a_has:
+            return True
+    return False
+
+
 def check_eligibility(
     eligibility_rules: dict[str, Any],
     profile: dict[str, Any],
@@ -59,7 +81,7 @@ def check_eligibility(
         if not student_degree:
             needs_review = True
             reasons.append("Profile degree missing; cannot verify degree requirement.")
-        elif not any(d in student_degree or student_degree in d for d in allowed_degrees):
+        elif not any(_degrees_match(student_degree, d) for d in allowed_degrees):
             eligible = False
             reasons.append(f"Degree '{profile.get('degree')}' does not match {allowed_degrees}.")
 

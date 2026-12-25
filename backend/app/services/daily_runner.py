@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any
+from urllib.parse import urlparse
 
 from sqlalchemy.orm import Session
 
@@ -22,6 +23,60 @@ logger = logging.getLogger(__name__)
 MAX_SEARCHES_PER_RUN = 8
 MAX_NEW_LISTINGS_PER_RUN = 20
 STALE_RUN_TIMEOUT = timedelta(minutes=30)
+
+# Known aggregator/blog hosts that should be deprioritized when an official or ATS link exists.
+_BLOG_AGGREGATOR_HOSTS = (
+    "scholarshipclaude.com",
+    "scholarshipunion.com",
+    "opportunitiescorners.com",
+    "opportunitydesk.org",
+    "afterschoolafrica.com",
+    "scholars4dev.com",
+    "youthop.com",
+    "brightscholarship.com",
+    "scholarshippositions.com",
+    "globalscholarships.com",
+)
+
+# Official program / ATS hosts that should always be preferred over blogs.
+_OFFICIAL_HOST_SUFFIXES = (
+    ".cern",
+    "smartrecruiters.com",
+    "greenhouse.io",
+    "lever.co",
+    "myworkdayjobs.com",
+    ".edu",
+    ".gov",
+    ".ac.uk",
+    ".ac.jp",
+    ".ethz.ch",
+    ".epfl.ch",
+)
+
+
+def url_authority_rank(url: str) -> int:
+    """Lower rank = preferred source.
+
+    0 = official institution / ATS (e.g. openlab.cern, jobs.smartrecruiters.com)
+    1 = other non-blog domain (e.g. .org / company site)
+    2 = known scholarship blog / aggregator
+    """
+    host = (urlparse(url).hostname or "").lower().strip(".")
+    if not host:
+        return 2
+    if any(host == b or host.endswith(f".{b}") for b in _BLOG_AGGREGATOR_HOSTS):
+        return 2
+    if any(host == s.lstrip(".") or host.endswith(s) for s in _OFFICIAL_HOST_SUFFIXES):
+        return 0
+    return 1
+
+
+def sort_results_preferring_official(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order search results so official/ATS URLs are processed before blog aggregators."""
+    return sorted(
+        results,
+        key=lambda item: url_authority_rank(str(item.get("url") or "")),
+    )
 
 
 def _utcnow() -> datetime:
@@ -168,7 +223,7 @@ def execute_daily_run(
                 errors.append(f"Search failed ({query[:40]}): {exc}")
                 continue
 
-            for item in results:
+            for item in sort_results_preferring_official(results):
                 if added >= MAX_NEW_LISTINGS_PER_RUN or budget_exhausted:
                     break
                 url = str(item.get("url") or "").strip()

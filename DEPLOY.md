@@ -5,7 +5,8 @@ Work through these steps in order when you are ready to go live on Render + Neon
 
 ## 1. Accounts & Keys Needed (save locally in `.env` for smoke tests first)
 
-- [ ] **Neon Postgres (free tier):** create project, copy connection string into `DATABASE_URL` (`postgresql+psycopg://...` or `postgresql://...`; `config.py` normalizes it automatically).
+- [ ] **Neon Postgres (free tier):** create project, copy the **direct (non-pooler)** connection string (hostname **without** `-pooler`, e.g. `postgresql://USER:PASS@ep-xxx.neon.tech/neondb?sslmode=require`) into `DATABASE_URL` (`config.py` auto-normalizes it to `postgresql+psycopg://`).
+  - *Why direct instead of pooler:* Alembic DDL migrations and LangGraph `PostgresSaver` benefit from direct Postgres connections (no PgBouncer transaction-pooler quirks with prepared statements).
   - *Do not use Render Postgres (expires after 30 days).*
 - [ ] **Groq API (free tier):** create key at `https://console.groq.com/keys`, set `GROQ_API_KEY` and confirm `GROQ_MODEL=openai/gpt-oss-120b` rate limits in the Groq console.
 - [ ] **Tavily Search API (free credits):** create key, set `TAVILY_API_KEY`.

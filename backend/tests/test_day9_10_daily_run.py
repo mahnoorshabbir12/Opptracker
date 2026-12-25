@@ -96,3 +96,19 @@ def test_execute_daily_run_respects_caps_and_skips_known_urls(db_session):
     assert finished.added == MAX_NEW_LISTINGS_PER_RUN
     assert finished.finished_at is not None
     assert finished.errors == []
+
+
+def test_sort_results_prefers_official_cern_and_smartrecruiters_over_blogs():
+    from app.services.daily_runner import sort_results_preferring_official
+
+    mixed = [
+        {"url": "https://scholarshipclaude.com/blog/cern-openlab-2027"},
+        {"url": "https://example.com/some-news-article"},
+        {"url": "https://jobs.smartrecruiters.com/CERN/744000012345"},
+        {"url": "https://openlab.cern/cern-openlab-summer-student-programme"},
+    ]
+    ordered = [r["url"] for r in sort_results_preferring_official(mixed)]
+    assert ordered[0] == "https://jobs.smartrecruiters.com/CERN/744000012345"
+    assert ordered[1] == "https://openlab.cern/cern-openlab-summer-student-programme"
+    assert ordered[-1] == "https://scholarshipclaude.com/blog/cern-openlab-2027"
+

@@ -139,3 +139,27 @@ def test_fit_and_learning_nudge():
 
     nudge_down = compute_learning_nudge(accepted_count=0, skipped_count=4)
     assert nudge_down == pytest.approx(-0.10, abs=0.001)
+
+
+def test_cern_degree_matching_and_six_semesters_rule():
+    profile = _sample_profile()  # BS Computer Science, semester=5, Switzerland not in targets
+    profile["target_countries"] = ["Switzerland", "Germany"]
+
+    res = evaluate_opportunity(
+        deadline=date(2027, 1, 21),
+        eligibility_rules={
+            "degrees": ["Bachelor", "Master"],
+            "country": "Switzerland",
+            "notes": "Must have completed at least 6 semesters of full-time university studies by summer.",
+        },
+        required_docs=["CV", "Transcript"],
+        opportunity_terms=["Python", "AI"],
+        profile=profile,
+        today=date(2026, 12, 25),
+    )
+    # Must NOT be marked closed/dropped — degree matches via equivalence, semester rule goes to needs_review
+    assert res["eligibility_result"].eligible is True
+    assert res["eligibility_result"].needs_review is True
+    assert res["status"] == "needs_review"
+    assert any("6 semesters" in r for r in res["eligibility_result"].reasons)
+
