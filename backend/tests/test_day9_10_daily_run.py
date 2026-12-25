@@ -112,3 +112,59 @@ def test_sort_results_prefers_official_cern_and_smartrecruiters_over_blogs():
     assert ordered[1] == "https://openlab.cern/cern-openlab-summer-student-programme"
     assert ordered[-1] == "https://scholarshipclaude.com/blog/cern-openlab-2027"
 
+
+def test_deduplicate_opportunities_keeps_official_url_and_preserves_action_events(db_session):
+    from datetime import date
+
+    from app.models import Action
+    from app.services.daily_runner import deduplicate_opportunities, normalize_programme_title
+
+    t_blog = "CERN openlab Summer Student Programme 2027: How to Apply | ScholarshipClaude"
+    t_official = "Applications open for the 2027 CERN openlab Summer Student Programme – CERN openlab"
+    assert normalize_programme_title(t_blog) == normalize_programme_title(t_official)
+
+    blog = Opportunity(
+        url="https://scholarshipclaude.com/blog/cern-openlab-summer-student-programme-2027-how-to-apply",
+        title=t_blog,
+        type="internship",
+        deadline=date(2027, 1, 21),
+        eligibility={},
+        required_docs=["CV"],
+        status="accepted",
+    )
+    official = Opportunity(
+        url="https://openlab.cern/applications-open-for-the-2027-cern-openlab-summer-student-programme",
+        title=t_official,
+        type="internship",
+        deadline=date(2027, 1, 21),
+        eligibility={},
+        required_docs=["CV"],
+        status="needs_review",
+    )
+    db_session.add_all([blog, official])
+    db_session.flush()
+
+    action = Action(
+        opportunity_id=blog.id,
+        proposed_events=[{"summary": "Deadline", "date": "2027-01-21", "offset_days": 0}],
+        note="Keep me",
+        state="approved",
+        calendar_event_ids=["evt-1", "evt-2", "evt-3", "evt-4"],
+    )
+    db_session.add(action)
+    db_session.commit()
+
+    merged = deduplicate_opportunities(db_session)
+    assert merged == 1
+
+    remaining = db_session.query(Opportunity).all()
+    assert len(remaining) == 1
+    assert remaining[0].url == official.url
+    assert remaining[0].status == "accepted"  # stronger status preserved
+
+    actions = db_session.query(Action).all()
+    assert len(actions) == 1
+    assert actions[0].opportunity_id == official.id
+    assert actions[0].calendar_event_ids == ["evt-1", "evt-2", "evt-3", "evt-4"]
+
+

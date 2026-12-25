@@ -163,3 +163,26 @@ def test_cern_degree_matching_and_six_semesters_rule():
     assert res["status"] == "needs_review"
     assert any("6 semesters" in r for r in res["eligibility_result"].reasons)
 
+
+def test_degree_matching_is_whole_word_bs_does_not_match_mbbs():
+    profile = _sample_profile()
+    profile["degree"] = "MBBS"
+
+    res = check_eligibility(
+        {"degrees": ["BS"]},
+        profile,
+    )
+    assert res.eligible is False
+    assert res.needs_review is False
+
+    # Reverse direction: student has BS, programme requires MBBS
+    profile_bs = _sample_profile()
+    profile_bs["degree"] = "BS Computer Science"
+    res_rev = check_eligibility(
+        {"degrees": ["MBBS"]},
+        profile_bs,
+    )
+    assert res_rev.eligible is False
+    assert res_rev.needs_review is False
+
+

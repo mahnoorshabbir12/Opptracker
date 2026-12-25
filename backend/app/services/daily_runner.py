@@ -1,14 +1,16 @@
 """Tavily search and background daily opportunity discovery runner."""
 
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import Any
 from urllib.parse import urlparse
 
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.models import Opportunity, Profile, RunLog
+from app.models import Action, Opportunity, Profile, RunLog
 from app.services.extractor import (
     DailyBudgetExhaustedError,
     extract_opportunity_from_text,
@@ -77,6 +79,86 @@ def sort_results_preferring_official(results: list[dict[str, Any]]) -> list[dict
         results,
         key=lambda item: url_authority_rank(str(item.get("url") or "")),
     )
+
+
+_TITLE_NOISE = re.compile(
+    r"\b(applications?\s+open\s+for\s+(the\s+)?|how\s+to\s+apply|apply\s+now|"
+    r"the|programme|program|20\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_programme_title(title: str) -> str:
+    """Normalize a listing title for cross-URL deduplication."""
+    # Strip trailing site names after |, – or :
+    cleaned = re.split(r"\s*[|–—]\s*|\s*:\s*how to apply\b", title, maxsplit=1, flags=re.IGNORECASE)[0]
+    cleaned = cleaned.lower()
+    cleaned = _TITLE_NOISE.sub(" ", cleaned)
+    cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+_STATUS_PRIORITY = {"accepted": 4, "needs_review": 3, "new": 2, "skipped": 1, "closed": 0}
+
+
+def deduplicate_opportunities(db: Session) -> int:
+    """Merge duplicate programmes sharing `(normalized_title, deadline)`.
+
+    Keeps the highest-authority (official/ATS) URL without losing any Action
+    rows or stored `calendar_event_ids`. Returns the number of merged duplicates.
+    """
+    groups: dict[tuple[str, Any], list[Opportunity]] = defaultdict(list)
+    for opp in db.query(Opportunity).all():
+        if opp.deadline is None:
+            continue
+        norm_title = normalize_programme_title(opp.title)
+        if not norm_title:
+            continue
+        groups[(norm_title, opp.deadline)].append(opp)
+
+    merged_count = 0
+    for opps in groups.values():
+        if len(opps) < 2:
+            continue
+        # Lowest url_authority_rank wins (official/ATS first); tie-break by oldest created_at
+        opps_sorted = sorted(opps, key=lambda o: (url_authority_rank(o.url), o.created_at))
+        winner = opps_sorted[0]
+        losers = opps_sorted[1:]
+
+        winner_actions = db.query(Action).filter(Action.opportunity_id == winner.id).all()
+        primary_action = winner_actions[0] if winner_actions else None
+
+        for loser in losers:
+            # Preserve the strongest status
+            if _STATUS_PRIORITY.get(loser.status, 0) > _STATUS_PRIORITY.get(winner.status, 0):
+                winner.status = loser.status
+
+            # Move or merge Action rows so calendar_event_ids are never lost
+            loser_actions = db.query(Action).filter(Action.opportunity_id == loser.id).all()
+            for la in loser_actions:
+                if primary_action is None:
+                    la.opportunity = winner
+                    primary_action = la
+                else:
+                    # Merge unique calendar_event_ids onto the winner's action
+                    seen_ids = list(primary_action.calendar_event_ids or [])
+                    for eid in list(la.calendar_event_ids or []):
+                        if eid not in seen_ids:
+                            seen_ids.append(eid)
+                    primary_action.calendar_event_ids = seen_ids
+                    if la.state in {"approved", "edited"} and primary_action.state == "pending":
+                        primary_action.state = la.state
+                    db.delete(la)
+
+            # Flush relationship reassignment before deleting loser so cascade="all, delete-orphan"
+            # never deletes the preserved Action row.
+            db.flush()
+            db.delete(loser)
+            merged_count += 1
+
+    if merged_count:
+        db.commit()
+    return merged_count
 
 
 def _utcnow() -> datetime:
@@ -270,6 +352,7 @@ def execute_daily_run(
                 db.commit()
                 added += 1
 
+        deduplicate_opportunities(db)
         _refresh_existing_opportunities(db, profile_dict)
     finally:
         run.found = found

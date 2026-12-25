@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date
+import re
 from typing import Any
 
 
@@ -45,16 +46,24 @@ _DEGREE_EQUIVALENTS: tuple[set[str], ...] = (
 )
 
 
+def _has_whole_term(text: str, term: str) -> bool:
+    """Match a degree term as a whole word/token (so 'bs' never matches 'mbbs')."""
+    if not text or not term:
+        return False
+    pattern = rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])"
+    return re.search(pattern, text) is not None
+
+
 def _degrees_match(student_degree: str, allowed_degree: str) -> bool:
     s = _norm(student_degree)
     a = _norm(allowed_degree)
     if not s or not a:
         return False
-    if a in s or s in a:
+    if _has_whole_term(s, a) or _has_whole_term(a, s):
         return True
     for group in _DEGREE_EQUIVALENTS:
-        s_has = any(token in s.split() or token in s for token in group)
-        a_has = any(token in a.split() or token in a for token in group)
+        s_has = any(_has_whole_term(s, token) for token in group)
+        a_has = any(_has_whole_term(a, token) for token in group)
         if s_has and a_has:
             return True
     return False
