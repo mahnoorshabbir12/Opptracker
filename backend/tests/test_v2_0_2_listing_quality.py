@@ -160,3 +160,77 @@ def test_execute_daily_run_skips_expired_and_roundups_and_keeps_missing_deadline
     assert opps[0].url == "https://example.org/valid-no-deadline"
     assert opps[0].deadline is None
     assert opps[0].status == "needs_review"
+
+
+def test_is_high_school_only_rejects_aimi_and_ucsc_and_keeps_university():
+    from app.services.daily_runner import is_high_school_only
+
+    hs_aimi, _ = is_high_school_only(
+        "AIMI Summer Research Internship",
+        {
+            "degrees": ["High School"],
+            "notes": "Students entering grades 9–12 in Fall 2027, must be older than 14.",
+        },
+    )
+    assert hs_aimi is True
+
+    hs_ucsc, _ = is_high_school_only(
+        "UCSC AI Summer Academy",
+        {
+            "degrees": ["High School"],
+            "notes": "Students entering grades 9–12 in Fall 2027; open to all nationalities.",
+        },
+    )
+    assert hs_ucsc is True
+
+    uni_eth, _ = is_high_school_only(
+        "ETH Zurich Student Summer Research Fellowship 2027",
+        {
+            "degrees": ["Bachelor's", "Master's"],
+            "notes": "Have completed two years of study by the start of the programme.",
+        },
+    )
+    assert uni_eth is False
+
+
+def test_feed_xml_excluded():
+    assert (
+        is_excluded_source_url(
+            "https://zshah101.github.io/Automated-List-Of-Summer-2027-and-Fall-2026-Tech-Internships/feed.xml"
+        )
+        is True
+    )
+
+
+def test_deduplicate_eth_null_deadline_duplicates(db_session):
+    from app.services.daily_runner import deduplicate_opportunities, normalize_programme_title
+
+    t1 = "ETH Zurich Student Summer Research Fellowship 2027 — Paid Research in Switzerland"
+    t2 = "ETH Student Summer Research Fellowship — Undergraduate in Computer Science"
+    assert normalize_programme_title(t1) == normalize_programme_title(t2)
+
+    o1 = Opportunity(
+        url="https://yatramap.codeyatranp.com/opportunities/eth-zurich-ssrf-2027-summer-research",
+        title=t1,
+        type="research",
+        deadline=None,
+        eligibility={"degrees": ["Undergraduate", "Graduate"]},
+        required_docs=["CV"],
+        status="needs_review",
+    )
+    o2 = Opportunity(
+        url="https://wigsat.org/programs/eth-student-summer-research-fellowship",
+        title=t2,
+        type="research",
+        deadline=None,
+        eligibility={"degrees": ["Bachelor's", "Master's"]},
+        required_docs=["CV"],
+        status="needs_review",
+    )
+    db_session.add_all([o1, o2])
+    db_session.commit()
+
+    merged = deduplicate_opportunities(db_session)
+    assert merged == 1
+    assert db_session.query(Opportunity).count() == 1
+

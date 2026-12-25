@@ -92,10 +92,11 @@ _TITLE_NOISE = re.compile(
 
 def normalize_programme_title(title: str) -> str:
     """Normalize a listing title for cross-URL deduplication."""
-    # Strip trailing site names after |, – or :
+    # Strip trailing site names or subtitles after |, –, —, or ": how to apply"
     cleaned = re.split(r"\s*[|–—]\s*|\s*:\s*how to apply\b", title, maxsplit=1, flags=re.IGNORECASE)[0]
     cleaned = cleaned.lower()
     cleaned = _TITLE_NOISE.sub(" ", cleaned)
+    cleaned = re.sub(r"\beth\s+zurich\b", "eth", cleaned)
     cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
@@ -106,13 +107,13 @@ _STATUS_PRIORITY = {"accepted": 4, "needs_review": 3, "new": 2, "skipped": 1, "c
 def deduplicate_opportunities(db: Session) -> int:
     """Merge duplicate programmes sharing `(normalized_title, deadline)`.
 
+    Handles both dated duplicates and `deadline=None` duplicates (e.g. two blog
+    pages for the same ETH Zurich Student Summer Research Fellowship).
     Keeps the highest-authority (official/ATS) URL without losing any Action
     rows or stored `calendar_event_ids`. Returns the number of merged duplicates.
     """
     groups: dict[tuple[str, Any], list[Opportunity]] = defaultdict(list)
     for opp in db.query(Opportunity).all():
-        if opp.deadline is None:
-            continue
         norm_title = normalize_programme_title(opp.title)
         if not norm_title:
             continue
@@ -254,9 +255,39 @@ EXCLUDED_SOCIAL_AND_VIDEO_HOSTS: tuple[str, ...] = (
 
 # URL path patterns that indicate feeds/roundups rather than a single opportunity page.
 _NON_SINGLE_PATH_RE = re.compile(
-    r"(/feed/?$|/rss/?$|/tag/|/category/|/posts?/|/reel/|/watch\b|/questions?/)",
+    r"(/feed/?$|/feed\.xml$|/rss/?$|/rss\.xml$|\.xml$|/tag/|/category/|/posts?/|/reel/|/watch\b|/questions?/)",
     re.IGNORECASE,
 )
+
+_HIGH_SCHOOL_TERM_RE = re.compile(
+    r"\b(high\s+school|secondary\s+school|pre[- ]?college|grades?\s+9\s*[–-]\s*12|k[- ]?12)\b",
+    re.IGNORECASE,
+)
+
+_UNIVERSITY_TERM_RE = re.compile(
+    r"\b(undergraduate|bachelor|b\.?\s*sc\.?|bs\b|master|m\.?\s*sc\.?|ms\b|phd|university|graduate|college\s+student)\b",
+    re.IGNORECASE,
+)
+
+
+def is_high_school_only(title: str, eligibility: dict[str, Any] | None) -> tuple[bool, str | None]:
+    """Return `(True, reason)` if eligibility text indicates a high-school-only programme."""
+    elig = eligibility or {}
+    degrees = [str(d).strip() for d in (elig.get("degrees") or []) if str(d).strip()]
+    notes = str(elig.get("notes") or "")
+
+    # Strongest signal: every listed degree is high-school / pre-college
+    if degrees and all(_HIGH_SCHOOL_TERM_RE.search(d) for d in degrees):
+        return True, f"High-school-only degrees: {degrees}"
+
+    # Secondary signal: notes/title mention high school / grades 9-12 with no university terms
+    combined_notes = f"{title} {notes}"
+    if _HIGH_SCHOOL_TERM_RE.search(combined_notes) and not _UNIVERSITY_TERM_RE.search(
+        f"{' '.join(degrees)} {notes}"
+    ):
+        return True, "High-school-only wording in eligibility/title"
+
+    return False, None
 
 # Title patterns that indicate roundups, trackers, lists, or generic social posts.
 _ROUNDUP_TITLE_RE = re.compile(
@@ -468,6 +499,14 @@ def execute_daily_run(
                 is_specific, skip_reason = is_single_opportunity_listing(url, extracted.title)
                 if not is_specific:
                     logger.info("Skipping non-specific listing %s: %s", url, skip_reason)
+                    continue
+
+                hs_only, hs_reason = is_high_school_only(
+                    extracted.title,
+                    extracted.eligibility.model_dump(mode="json"),
+                )
+                if hs_only:
+                    logger.info("Skipping high-school-only listing %s: %s", url, hs_reason)
                     continue
 
                 # Skip listings whose deadline has already passed (never store dead items)
