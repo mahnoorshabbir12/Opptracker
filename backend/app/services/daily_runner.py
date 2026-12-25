@@ -253,9 +253,11 @@ EXCLUDED_SOCIAL_AND_VIDEO_HOSTS: tuple[str, ...] = (
     "t.me",
 )
 
-# URL path patterns that indicate feeds/roundups rather than a single opportunity page.
+# URL path patterns that indicate feeds/roundups/search hubs rather than a single opportunity page.
 _NON_SINGLE_PATH_RE = re.compile(
-    r"(/feed/?$|/feed\.xml$|/rss/?$|/rss\.xml$|\.xml$|/tag/|/category/|/posts?/|/reel/|/watch\b|/questions?/)",
+    r"(/feed/?$|/feed\.xml$|/rss/?$|/rss\.xml$|\.xml$|/tag/|/category/|/posts?/|/reel/|/watch\b|/questions?/|"
+    r"/search/?$|/browse/?$|/explore/?$|/internships/research/[a-z-]+/?$|"
+    r"/(jobs|internships|scholarships|fellowships|opportunities)/?$)",
     re.IGNORECASE,
 )
 

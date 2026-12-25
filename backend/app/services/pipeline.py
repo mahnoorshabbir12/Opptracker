@@ -69,6 +69,60 @@ def _degrees_match(student_degree: str, allowed_degree: str) -> bool:
     return False
 
 
+_WORK_RIGHTS_RE = re.compile(
+    r"(?:permanent\s+legal\s+right\s+to\s+work|unrestricted\s+work\s+authorization|"
+    r"legal\s+right\s+to\s+work|must\s+(?:already\s+)?be\s+(?:authorized|authorised)\s+to\s+work|"
+    r"no\s+visa\s+sponsorship|citizens?\s+only|citizenship\s+required)\s*(?:in\s+([A-Za-z][A-Za-z\s]{2,30}?))?(?:[.,;\n]|$)",
+    re.IGNORECASE,
+)
+
+# Common country → nationality mapping for explicit work-rights checks
+_COUNTRY_TO_NATIONALITIES: dict[str, set[str]] = {
+    "germany": {"german", "germany"},
+    "uk": {"british", "uk", "united kingdom"},
+    "united kingdom": {"british", "uk", "united kingdom"},
+    "us": {"american", "us", "usa", "united states"},
+    "usa": {"american", "us", "usa", "united states"},
+    "united states": {"american", "us", "usa", "united states"},
+    "canada": {"canadian", "canada"},
+    "switzerland": {"swiss", "switzerland"},
+    "france": {"french", "france"},
+    "australia": {"australian", "australia"},
+}
+
+
+def _check_work_rights_note(notes: str, student_nationality: str) -> tuple[bool | None, str | None]:
+    """Check explicit work-rights / citizenship requirements in notes.
+
+    Returns:
+      - `(False, reason)` when a specific country's permanent work rights/citizenship
+        are required and do not match the student's nationality (and sponsorship is not offered).
+      - `(None, None)` when no clear work-rights mismatch is found (caller falls back to needs_review).
+    """
+    if not notes:
+        return None, None
+    notes_low = notes.lower()
+    if "sponsorship available" in notes_low or "visa sponsorship provided" in notes_low:
+        return None, None
+
+    match = _WORK_RIGHTS_RE.search(notes)
+    if not match:
+        return None, None
+
+    country = (match.group(1) or "").strip().lower()
+    if not country:
+        return None, None  # Unclear wording — keep needs_review
+
+    nat = _norm(student_nationality)
+    if not nat:
+        return None, None  # Cannot prove mismatch without profile nationality
+
+    allowed = _COUNTRY_TO_NATIONALITIES.get(country, {country})
+    if nat not in allowed:
+        return False, f"Requires permanent work rights/citizenship in {country.title()} (profile: {student_nationality})."
+    return None, None
+
+
 def check_eligibility(
     eligibility_rules: dict[str, Any],
     profile: dict[str, Any],
@@ -133,10 +187,14 @@ def check_eligibility(
                 f"Country '{eligibility_rules.get('country')}' is outside target countries."
             )
 
-    # 5. Optional vague wording check via LLM (only when notes are present)
+    # 5. Explicit work-rights / citizenship check + optional vague wording check
     notes = str(eligibility_rules.get("notes") or "").strip()
     if notes:
-        if vague_llm_checker is not None:
+        wr_ok, wr_reason = _check_work_rights_note(notes, student_nationality)
+        if wr_ok is False:
+            eligible = False
+            reasons.append(wr_reason or f"Work rights mismatch: {notes}")
+        elif vague_llm_checker is not None:
             # Never send name, contact details, or documents — only needed profile fields.
             minimal_profile = {
                 "degree": profile.get("degree"),

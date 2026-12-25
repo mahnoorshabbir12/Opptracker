@@ -234,3 +234,51 @@ def test_deduplicate_eth_null_deadline_duplicates(db_session):
     assert merged == 1
     assert db_session.query(Opportunity).count() == 1
 
+
+def test_rejects_iagora_hub_and_search_result_pages():
+    assert is_excluded_source_url("https://www.iagora.com/work/en/internships/research/switzerland") is True
+    assert is_excluded_source_url("https://example.org/jobs") is True
+    assert is_excluded_source_url("https://example.org/internships/") is True
+    assert is_excluded_source_url("https://example.org/search") is True
+    # Specific single job page must still be allowed
+    assert is_excluded_source_url("https://www.qarera.com/job/3074295") is False
+
+
+def test_work_rights_mismatch_marks_qarera_ineligible_and_unclear_stays_needs_review():
+    from app.services.pipeline import check_eligibility, evaluate_opportunity
+
+    profile = {
+        "degree": "BS Computer Science",
+        "semester": 5,
+        "cgpa": 3.6,
+        "nationality": "Pakistan",
+        "skills": ["Python", "AI"],
+        "interests": ["Research"],
+        "target_countries": ["Germany"],
+        "documents_ready": ["CV"],
+    }
+
+    # Real Qarera page rule: permanent legal right to work in Germany
+    qarera = evaluate_opportunity(
+        deadline=None,
+        eligibility_rules={
+            "degrees": ["Computer Science", "Artificial Intelligence", "Data Science", "Engineering"],
+            "country": "Germany",
+            "notes": "Penultimate year student, able to intern in June 2027, start full time July 2028, must have permanent legal right to work in Germany",
+        },
+        required_docs=["CV"],
+        opportunity_terms=["Python", "AI"],
+        profile=profile,
+    )
+    assert qarera["eligibility_result"].eligible is False
+    assert qarera["status"] == "closed"  # hidden by default in Shortlist
+
+    # Unclear wording without a specific country → keep needs_review
+    unclear = check_eligibility(
+        {"notes": "Must already be authorized to work locally; sponsorship unclear."},
+        profile,
+    )
+    assert unclear.eligible is True
+    assert unclear.needs_review is True
+
+
