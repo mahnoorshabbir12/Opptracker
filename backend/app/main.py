@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
-from app.routes import actions, auth, health, internal, opportunities, profile
+from app.routes import actions, auth, documents, health, internal, opportunities, profile, search_now
 
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
@@ -18,7 +18,7 @@ async def lifespan(_app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="OppTracker API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="OppTracker API", version="0.2.0", lifespan=lifespan)
 
     app.include_router(health.router)
     app.include_router(auth.router)
@@ -26,6 +26,8 @@ def create_app() -> FastAPI:
     app.include_router(opportunities.router)
     app.include_router(actions.router)
     app.include_router(internal.router)
+    app.include_router(search_now.router)
+    app.include_router(documents.router)
 
     if FRONTEND_DIST.exists():
         assets_dir = FRONTEND_DIST / "assets"

@@ -82,6 +82,31 @@ class TokenBudgetLimiter:
 shared_token_limiter = TokenBudgetLimiter()
 
 
+def consume_daily_groq_tokens(db, estimated_tokens: int, daily_limit: int = 200_000) -> int:
+    """Persist daily Groq token usage in Neon (`groq_usage` table).
+
+    Ensures container restarts never reset the daily token budget.
+    Raises DailyBudgetExhaustedError if adding `estimated_tokens` exceeds `daily_limit`.
+    """
+    from datetime import datetime, timezone
+    from app.models import GroqUsage
+
+    today = datetime.now(timezone.utc).date()
+    row = db.query(GroqUsage).filter(GroqUsage.usage_date == today).first()
+    current = row.tokens_used if row else 0
+    if current + estimated_tokens > daily_limit:
+        raise DailyBudgetExhaustedError(
+            f"Daily Groq token budget reached ({current}/{daily_limit})."
+        )
+    if row is None:
+        row = GroqUsage(usage_date=today, tokens_used=estimated_tokens)
+        db.add(row)
+    else:
+        row.tokens_used = current + estimated_tokens
+    db.commit()
+    return row.tokens_used
+
+
 def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 

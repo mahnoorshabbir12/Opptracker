@@ -67,7 +67,7 @@ def get_daily_status(db: Session = Depends(get_db)) -> dict:
         return {"data": {"status": "idle", "run": None}}
 
     active = find_active_run(db)
-    state = "running" if active and active.id == latest.id else ("finished" if latest.finished_at else "dead")
+    state = "running" if active and active.id == latest.id else (latest.status if latest.finished_at else "dead")
     return {
         "data": {
             "status": state,

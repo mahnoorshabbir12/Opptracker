@@ -24,6 +24,8 @@ def _to_response(profile: Profile) -> ProfileResponse:
         interests=list(profile.interests or []),
         target_countries=list(profile.target_countries or []),
         documents_ready=list(profile.documents_ready or []),
+        email_reminders_enabled=bool(profile.email_reminders_enabled),
+        reminder_email=profile.reminder_email,
         updated_at=profile.updated_at,
     )
 
@@ -64,6 +66,8 @@ def update_profile(payload: ProfilePayload, db: Session = Depends(get_db)) -> di
     profile.interests = payload.interests
     profile.target_countries = payload.target_countries
     profile.documents_ready = payload.documents_ready
+    profile.email_reminders_enabled = payload.email_reminders_enabled
+    profile.reminder_email = (payload.reminder_email or "").strip() or None
     db.commit()
     db.refresh(profile)
     return {"data": _to_response(profile).model_dump(mode="json")}

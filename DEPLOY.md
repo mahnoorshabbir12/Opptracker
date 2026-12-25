@@ -56,7 +56,20 @@ alembic -c backend/alembic.ini upgrade head
 - [ ] Confirm it wakes Render, starts `POST /internal/daily`, polls `GET /internal/daily/status` every minute until finished, and adds real listings.
 - [ ] Confirm cron schedule `0 2 * * *` (07:00 Pakistan time) is enabled.
 
-## 6. Final Verification
+## 6. v2 Setup (Email Reminders & Dedicated Gmail Inbox)
+
+- [ ] **Resend HTTP API (free tier: 100 emails/day, 3,000/month):**
+  1. Create a free account at `https://resend.com` and generate an API key (`RESEND_API_KEY`).
+  2. Set `RESEND_FROM=onboarding@resend.dev` (no custom domain required — restricts delivery to your own signup email).
+  3. Set `ALERT_EMAIL` to the exact email address used for your Resend account.
+  4. Enable **Email reminders** inside OppTracker → **Profile** to grant opt-in consent.
+- [ ] **Dedicated Forwarded-Only Gmail Inbox (IMAP + App Password):**
+  1. Create a **separate** Gmail address exclusively for forwarded opportunity emails (never your personal inbox).
+  2. Enable 2-Step Verification on that dedicated account and generate a 16-character **App Password**.
+  3. Set `IMAP_EMAIL`, `IMAP_APP_PASSWORD`, and `IMAP_ALLOWED_SENDERS` (comma-separated list of your own addresses allowed to forward mail).
+- [ ] Run v2 migrations on Neon: `alembic -c backend/alembic.ini upgrade head` (`0002` through `0005`).
+
+## 7. Final Verification
 
 - [ ] Approve one pending action → confirm 4 all-day events created once in `OppTracker` (7, 3, 1 days before + deadline).
 - [ ] Reject one pending action → confirm 0 events created and rejection saved.

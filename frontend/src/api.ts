@@ -8,6 +8,38 @@ export interface Profile {
   interests: string[];
   target_countries: string[];
   documents_ready: string[];
+  email_reminders_enabled: boolean;
+  reminder_email: string | null;
+  updated_at?: string | null;
+}
+
+export interface SearchRunStatus {
+  status: string;
+  cooldown_seconds: number;
+  daily_searches_used: number;
+  daily_searches_limit: number;
+  run: {
+    id: string;
+    trigger: string;
+    status: string;
+    searches_used: number;
+    started_at: string;
+    finished_at: string | null;
+    found: number;
+    added: number;
+    errors: string[];
+  } | null;
+}
+
+export interface DocumentItem {
+  id: string;
+  doc_type: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  issued_date: string | null;
+  is_readable: boolean;
+  read_error: string | null;
   updated_at?: string | null;
 }
 
@@ -113,5 +145,36 @@ export const api = {
     apiRequest<ActionItem>(`/api/actions/${id}/decision`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  searchNow: () =>
+    apiRequest<{ run_id: string; status: string; trigger: string }>("/api/search-now", {
+      method: "POST",
+    }),
+  searchNowStatus: () => apiRequest<SearchRunStatus>("/api/search-now/status"),
+
+  listDocuments: () => apiRequest<{ items: DocumentItem[] }>("/api/documents"),
+  uploadDocument: async (formData: FormData): Promise<DocumentItem> => {
+    const res = await fetch("/api/documents", {
+      method: "POST",
+      credentials: "include",
+      body: formData,
+    });
+    if (!res.ok) {
+      let message = `Upload failed (${res.status})`;
+      try {
+        const body = (await res.json()) as { detail?: string };
+        message = body.detail || message;
+      } catch {
+        // ignore
+      }
+      throw new Error(message);
+    }
+    const json = (await res.json()) as { data: DocumentItem };
+    return json.data;
+  },
+  deleteDocument: (id: string) =>
+    apiRequest<{ deleted: boolean; id: string }>(`/api/documents/${id}`, {
+      method: "DELETE",
     }),
 };

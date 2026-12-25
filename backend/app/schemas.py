@@ -31,6 +31,8 @@ class ProfilePayload(BaseModel):
     interests: list[str] = Field(default_factory=list, max_length=100)
     target_countries: list[str] = Field(default_factory=list, max_length=100)
     documents_ready: list[str] = Field(default_factory=list, max_length=100)
+    email_reminders_enabled: bool = False
+    reminder_email: str | None = Field(default=None, max_length=320)
 
     @field_validator("degree", "nationality")
     @classmethod

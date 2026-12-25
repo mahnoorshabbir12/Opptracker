@@ -23,8 +23,10 @@ from app.services.url_guard import UnsafeURLError
 logger = logging.getLogger(__name__)
 
 MAX_SEARCHES_PER_RUN = 8
+MAX_SEARCHES_PER_DAY = 16
 MAX_NEW_LISTINGS_PER_RUN = 20
 STALE_RUN_TIMEOUT = timedelta(minutes=30)
+MANUAL_COOLDOWN = timedelta(hours=1)
 
 # Known aggregator/blog hosts that should be deprioritized when an official or ATS link exists.
 _BLOG_AGGREGATOR_HOSTS = (
@@ -171,20 +173,61 @@ def _as_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def mark_stale_runs_interrupted(db: Session, now: datetime | None = None) -> int:
+    """Mark any unfinished run older than 30 minutes as interrupted (e.g. Render slept)."""
+    ref = _as_utc(now or _utcnow())
+    open_runs = db.query(RunLog).filter(RunLog.finished_at.is_(None)).all()
+    marked = 0
+    for run in open_runs:
+        if ref - _as_utc(run.started_at) > STALE_RUN_TIMEOUT:
+            run.status = "interrupted"
+            run.finished_at = ref
+            errors = list(run.errors or [])
+            errors.append("Run marked interrupted after exceeding 30-minute timeout.")
+            run.errors = errors
+            marked += 1
+    if marked:
+        db.commit()
+    return marked
+
+
 def find_active_run(db: Session, now: datetime | None = None) -> RunLog | None:
     """Return an active RunLog if one started within the last 30 minutes and hasn't finished."""
-    ref = _as_utc(now or _utcnow())
-    candidate = (
+    mark_stale_runs_interrupted(db, now=now)
+    return (
         db.query(RunLog)
         .filter(RunLog.finished_at.is_(None))
         .order_by(RunLog.started_at.desc())
         .first()
     )
-    if candidate is None:
-        return None
-    if ref - _as_utc(candidate.started_at) > STALE_RUN_TIMEOUT:
-        return None  # Older than 30 min → treated as dead
-    return candidate
+
+
+def get_daily_searches_used(db: Session, now: datetime | None = None) -> int:
+    """Sum Tavily searches used across all scheduled + manual runs for the current UTC day."""
+    ref = _as_utc(now or _utcnow())
+    day_start = datetime(ref.year, ref.month, ref.day, tzinfo=timezone.utc)
+    runs = db.query(RunLog).filter(RunLog.started_at >= day_start).all()
+    return sum(int(r.searches_used or 0) for r in runs)
+
+
+def get_remaining_daily_searches(db: Session, now: datetime | None = None) -> int:
+    return max(0, MAX_SEARCHES_PER_DAY - get_daily_searches_used(db, now=now))
+
+
+def get_manual_cooldown_seconds(db: Session, now: datetime | None = None) -> int:
+    """Return seconds remaining in the 1-hour cooldown for manual Search now runs."""
+    ref = _as_utc(now or _utcnow())
+    last_manual = (
+        db.query(RunLog)
+        .filter(RunLog.trigger == "manual")
+        .order_by(RunLog.started_at.desc())
+        .first()
+    )
+    if last_manual is None:
+        return 0
+    elapsed = ref - _as_utc(last_manual.started_at)
+    remaining = (MANUAL_COOLDOWN - elapsed).total_seconds()
+    return max(0, int(remaining) + (1 if remaining > int(remaining) else 0))
 
 
 def build_search_queries(profile: Profile) -> list[str]:
@@ -292,13 +335,23 @@ def execute_daily_run(
     errors: list[str] = []
     found = 0
     added = 0
+    searches_used = 0
     budget_exhausted = False
 
     try:
-        queries = build_search_queries(profile)[:MAX_SEARCHES_PER_RUN]
+        remaining_today = get_remaining_daily_searches(db)
+        allowed_searches = min(MAX_SEARCHES_PER_RUN, remaining_today)
+        if allowed_searches == 0:
+            errors.append(
+                f"Daily Tavily search quota reached ({MAX_SEARCHES_PER_DAY}/{MAX_SEARCHES_PER_DAY})."
+            )
+        queries = build_search_queries(profile)[:allowed_searches]
         for query in queries:
             if added >= MAX_NEW_LISTINGS_PER_RUN or budget_exhausted:
                 break
+            searches_used += 1
+            run.searches_used = searches_used
+            db.commit()
             try:
                 results = active_search(query)
             except Exception as exc:
@@ -317,6 +370,9 @@ def execute_daily_run(
                 try:
                     html_or_text = active_fetch(url)
                     cleaned = strip_html_to_main_text(html_or_text)
+                    from app.services.extractor import consume_daily_groq_tokens, estimate_tokens
+
+                    consume_daily_groq_tokens(db, estimate_tokens(cleaned) + 600)
                     extracted = active_extract(text=cleaned, url=url)
                 except DailyBudgetExhaustedError as exc:
                     errors.append(str(exc))
@@ -352,12 +408,34 @@ def execute_daily_run(
                 db.commit()
                 added += 1
 
+        # v2 Feature 4: Read new allowlisted forwarded emails from dedicated IMAP inbox
+        try:
+            from app.services.imap_reader import process_forwarded_emails
+
+            email_res = process_forwarded_emails(db, profile_dict)
+            added += email_res["added"]
+            found += email_res["added"]
+            errors.extend(email_res["errors"])
+        except Exception as exc:
+            errors.append(f"IMAP reader error: {exc}")
+
         deduplicate_opportunities(db)
         _refresh_existing_opportunities(db, profile_dict)
+
+        # v2 Feature 2: Send due email reminders (accepted + approved, idempotent)
+        try:
+            from app.services.email_service import send_due_email_reminders
+
+            rem_res = send_due_email_reminders(db)
+            errors.extend(rem_res["errors"])
+        except Exception as exc:
+            errors.append(f"Email reminder error: {exc}")
     finally:
         run.found = found
         run.added = added
+        run.searches_used = searches_used
         run.errors = errors
+        run.status = "completed"
         run.finished_at = _utcnow()
         db.commit()
         db.refresh(run)

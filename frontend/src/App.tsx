@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { ActionItem, Opportunity, Profile, api } from "./api";
+import { ActionItem, DocumentItem, Opportunity, Profile, SearchRunStatus, api } from "./api";
 
 type AuthState = "loading" | "unauthenticated" | "authenticated";
 type Tab = "shortlist" | "approvals" | "add" | "profile";
@@ -77,7 +77,20 @@ export default function App() {
   const [interestsText, setInterestsText] = useState("");
   const [countriesText, setCountriesText] = useState("");
   const [docsText, setDocsText] = useState("");
+  const [emailRemindersEnabled, setEmailRemindersEnabled] = useState(false);
+  const [reminderEmail, setReminderEmail] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
+
+  // v2: Search now state
+  const [searchStatus, setSearchStatus] = useState<SearchRunStatus | null>(null);
+  const [startingSearch, setStartingSearch] = useState(false);
+
+  // v2: Documents state
+  const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [docType, setDocType] = useState("cv");
+  const [docIssuedDate, setDocIssuedDate] = useState("");
+  const [docFile, setDocFile] = useState<File | null>(null);
+  const [uploadingDoc, setUploadingDoc] = useState(false);
 
   // Deadline edit state
   const [editingDeadlineId, setEditingDeadlineId] = useState<string | null>(null);
@@ -108,9 +121,21 @@ export default function App() {
       setInterestsText(profData.interests.join(", "));
       setCountriesText(profData.target_countries.join(", "));
       setDocsText(profData.documents_ready.join(", "));
+      setEmailRemindersEnabled(Boolean(profData.email_reminders_enabled));
+      setReminderEmail(profData.reminder_email ?? "");
     } catch (err) {
       flash("err", err instanceof Error ? err.message : "Failed to load data");
     }
+
+    api
+      .searchNowStatus()
+      .then((res) => setSearchStatus(res))
+      .catch(() => {});
+
+    api
+      .listDocuments()
+      .then((res) => setDocuments(res.items))
+      .catch(() => {});
 
     try {
       const actionData = await api.listActions();
@@ -238,6 +263,8 @@ export default function App() {
         interests: csvToList(interestsText),
         target_countries: csvToList(countriesText),
         documents_ready: csvToList(docsText),
+        email_reminders_enabled: emailRemindersEnabled,
+        reminder_email: reminderEmail.trim() || null,
       });
       setProfile(saved);
       flash("ok", "Profile saved.");
@@ -245,6 +272,59 @@ export default function App() {
       flash("err", err instanceof Error ? err.message : "Could not save profile");
     } finally {
       setSavingProfile(false);
+    }
+  }
+
+  async function handleSearchNow() {
+    setStartingSearch(true);
+    try {
+      await api.searchNow();
+      flash("ok", "Search started in the background.");
+      const st = await api.searchNowStatus();
+      setSearchStatus(st);
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : "Could not start search");
+    } finally {
+      setStartingSearch(false);
+    }
+  }
+
+  async function handleUploadDocument(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!docFile) {
+      flash("err", "Choose a PDF file first.");
+      return;
+    }
+    setUploadingDoc(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", docFile);
+      fd.append("doc_type", docType);
+      if (docIssuedDate) fd.append("issued_date", docIssuedDate);
+      const uploaded = await api.uploadDocument(fd);
+      setDocuments((prev) => [uploaded, ...prev]);
+      setDocFile(null);
+      setDocIssuedDate("");
+      flash(
+        uploaded.is_readable ? "ok" : "err",
+        uploaded.is_readable
+          ? `Uploaded ${uploaded.filename}.`
+          : `Uploaded with warning: ${uploaded.read_error || "unreadable PDF"}`
+      );
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploadingDoc(false);
+    }
+  }
+
+  async function handleDeleteDocument(id: string) {
+    try {
+      await api.deleteDocument(id);
+      setDocuments((prev) => prev.filter((d) => d.id !== id));
+      flash("ok", "Document deleted.");
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : "Delete failed");
     }
   }
 
@@ -434,15 +514,43 @@ export default function App() {
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div>
             <p className="text-lg font-bold tracking-tight text-blue-700">OppTracker</p>
-            <p className="text-xs text-slate-500">Last run: {formatLastRun(lastRunAt)}</p>
+            <p className="text-xs text-slate-500">
+              Last run: {formatLastRun(lastRunAt)}
+              {searchStatus && (
+                <span className="ml-2">
+                  · Searches today: {searchStatus.daily_searches_used}/
+                  {searchStatus.daily_searches_limit}
+                </span>
+              )}
+            </p>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            Sign out
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSearchNow}
+              disabled={
+                startingSearch ||
+                searchStatus?.status === "running" ||
+                (searchStatus?.cooldown_seconds ?? 0) > 0
+              }
+              className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {searchStatus?.status === "running"
+                ? "Searching…"
+                : (searchStatus?.cooldown_seconds ?? 0) > 0
+                  ? `Cooldown (${Math.ceil((searchStatus?.cooldown_seconds ?? 0) / 60)}m)`
+                  : startingSearch
+                    ? "Starting…"
+                    : "Search now"}
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Sign out
+            </button>
+          </div>
         </div>
         <nav className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-4 pb-2 sm:px-6">
           {(
@@ -732,13 +840,31 @@ export default function App() {
               </div>
               <div className="sm:col-span-2">
                 <label className="mb-1 block text-sm font-medium text-slate-700">
-                  Documents ready (comma-separated)
+                  Documents ready (legacy checklist, comma-separated)
                 </label>
                 <input
                   value={docsText}
                   onChange={(e) => setDocsText(e.target.value)}
                   placeholder="CV, Transcript, Passport"
                   className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
+                />
+              </div>
+              <div className="sm:col-span-2 rounded-xl border border-blue-100 bg-blue-50/50 p-4 space-y-3">
+                <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={emailRemindersEnabled}
+                    onChange={(e) => setEmailRemindersEnabled(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                  Email me deadline reminders (7, 3, and 1 days before for accepted & approved items)
+                </label>
+                <input
+                  type="email"
+                  value={reminderEmail}
+                  onChange={(e) => setReminderEmail(e.target.value)}
+                  placeholder="Your email (must match ALERT_EMAIL)"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm"
                 />
               </div>
               <div className="sm:col-span-2 flex items-center gap-3">
@@ -756,6 +882,92 @@ export default function App() {
                 )}
               </div>
             </form>
+
+            <div className="mt-8 border-t border-slate-100 pt-6">
+              <h3 className="text-base font-semibold text-slate-900">Uploaded Documents (PDF only, max 2 MB)</h3>
+              <p className="mt-1 text-xs text-slate-500">
+                Stored in Neon Postgres. Document contents are never sent to Groq.
+              </p>
+              <form onSubmit={handleUploadDocument} className="mt-4 grid gap-3 sm:grid-cols-4">
+                <select
+                  value={docType}
+                  onChange={(e) => setDocType(e.target.value)}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="cv">CV</option>
+                  <option value="transcript">Transcript</option>
+                  <option value="sop">SOP</option>
+                  <option value="reference letter">Reference Letter</option>
+                  <option value="passport">Passport</option>
+                  <option value="ielts">IELTS</option>
+                  <option value="other">Other</option>
+                </select>
+                <input
+                  type="date"
+                  value={docIssuedDate}
+                  onChange={(e) => setDocIssuedDate(e.target.value)}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  aria-label="Issue date"
+                />
+                <input
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  onChange={(e) => setDocFile(e.target.files?.[0] ?? null)}
+                  className="text-xs text-slate-600 file:mr-2 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-blue-700"
+                />
+                <button
+                  type="submit"
+                  disabled={uploadingDoc}
+                  className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  {uploadingDoc ? "Uploading…" : "Upload PDF"}
+                </button>
+              </form>
+
+              <ul className="mt-4 space-y-2">
+                {documents.length === 0 ? (
+                  <li className="text-xs text-slate-500">No documents uploaded yet.</li>
+                ) : (
+                  documents.map((doc) => (
+                    <li
+                      key={doc.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs"
+                    >
+                      <div>
+                        <span className="font-semibold capitalize text-slate-900">{doc.doc_type}</span>
+                        <span className="ml-2 text-slate-500">{doc.filename}</span>
+                        <span className="ml-2 text-slate-400">
+                          ({Math.round(doc.size_bytes / 1024)} KB)
+                        </span>
+                        {doc.issued_date && (
+                          <span className="ml-2 text-slate-500">Issued {doc.issued_date}</span>
+                        )}
+                        {!doc.is_readable && (
+                          <span className="ml-2 rounded bg-red-50 px-1.5 py-0.5 font-medium text-red-700">
+                            {doc.read_error || "Unreadable"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex gap-2">
+                        <a
+                          href={`/api/documents/${doc.id}/download`}
+                          className="font-medium text-blue-700 hover:underline"
+                        >
+                          Download
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteDocument(doc.id)}
+                          className="font-medium text-red-600 hover:underline"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </li>
+                  ))
+                )}
+              </ul>
+            </div>
           </section>
         )}
       </main>

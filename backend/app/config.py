@@ -54,6 +54,27 @@ class Settings(BaseSettings):
     login_rate_limit_max_attempts: int = 5
     login_rate_limit_window_seconds: int = 60 * 15  # 15 minutes
 
+    # v2: Email reminders (Resend HTTP API)
+    resend_api_key: str = ""
+    resend_from: str = "onboarding@resend.dev"
+    alert_email: str = ""
+
+    # v2: Gmail IMAP reading (dedicated forwarded-only inbox)
+    imap_host: str = "imap.gmail.com"
+    imap_port: int = 993
+    imap_email: str = ""
+    imap_app_password: str = ""
+    imap_folder: str = "INBOX"
+    imap_allowed_senders: str = ""
+
+    @property
+    def allowed_imap_senders(self) -> set[str]:
+        return {
+            addr.strip().lower()
+            for addr in self.imap_allowed_senders.split(",")
+            if addr.strip()
+        }
+
     @property
     def is_render(self) -> bool:
         return self.render.strip().lower() in {"1", "true", "yes"}
