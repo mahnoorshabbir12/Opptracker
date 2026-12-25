@@ -9,6 +9,9 @@ os.environ.setdefault("SESSION_SECRET", "test-session-signing-key-32bytes!!")
 os.environ.setdefault("CRON_SECRET", "test-cron-secret")
 os.environ.setdefault("COOKIE_SECURE", "false")
 os.environ.setdefault("ENVIRONMENT", "test")
+os.environ["IMAP_ALLOWED_SENDERS"] = ""
+os.environ["RESEND_API_KEY"] = ""
+os.environ["ALERT_EMAIL"] = ""
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:

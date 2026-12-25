@@ -105,23 +105,49 @@ def _extract_first_safe_url(text: str, message_id: str, url_validator=None) -> s
     return f"email://{digest}"
 
 
-def fetch_raw_messages_imap(max_messages: int = MAX_EMAILS_PER_RUN) -> list[bytes]:
-    """Fetch recent raw RFC822 messages from the dedicated forwarded-only IMAP inbox."""
+def fetch_raw_messages_imap(
+    max_messages: int = MAX_EMAILS_PER_RUN,
+    allowed_senders: set[str] | None = None,
+) -> list[bytes]:
+    """Fetch recent raw messages from allowed senders ONLY without touching other mail.
+
+    Privacy/safety guarantees (safe even on a shared existing inbox):
+    - Opens mailbox with `readonly=True` (never deletes, moves, or modifies flags).
+    - Uses server-side `IMAP SEARCH FROM "<sender>"` for each allowlisted address
+      (never `SEARCH ALL`, so other messages' bodies are never downloaded).
+    - Fetches with `(BODY.PEEK[])` so nothing is ever marked as read.
+    """
     settings = get_settings()
     if not settings.imap_email or not settings.imap_app_password:
         return []
 
+    allowlist = allowed_senders if allowed_senders is not None else settings.allowed_imap_senders
+    if not allowlist:
+        return []
+
     raw_list: list[bytes] = []
+    seen_uids: set[bytes] = set()
     mail = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port)
     try:
         mail.login(settings.imap_email, settings.imap_app_password)
         mail.select(settings.imap_folder or "INBOX", readonly=True)
-        status, data = mail.search(None, "ALL")
-        if status != "OK" or not data or not data[0]:
-            return []
-        msg_ids = data[0].split()[-max_messages:]
-        for mid in reversed(msg_ids):
-            st, msg_data = mail.fetch(mid, "(RFC822)")
+
+        matched_ids: list[bytes] = []
+        for sender in sorted(allowlist):
+            safe_sender = sender.replace('"', "").replace("\\", "").strip()
+            if not safe_sender:
+                continue
+            status, data = mail.search(None, "FROM", f'"{safe_sender}"')
+            if status != "OK" or not data or not data[0]:
+                continue
+            for mid in data[0].split():
+                if mid not in seen_uids:
+                    seen_uids.add(mid)
+                    matched_ids.append(mid)
+
+        # Fetch newest matches first, capped at max_messages, using BODY.PEEK[]
+        for mid in sorted(matched_ids, key=lambda x: int(x), reverse=True)[:max_messages]:
+            st, msg_data = mail.fetch(mid, "(BODY.PEEK[])")
             if st != "OK" or not msg_data:
                 continue
             for part in msg_data:

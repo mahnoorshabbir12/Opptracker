@@ -143,3 +143,47 @@ def test_imap_reader_does_not_record_message_id_on_extraction_failure(db_session
     assert res["added"] == 0
     assert len(res["errors"]) == 1
     assert db_session.query(ProcessedEmail).count() == 0  # NOT recorded on failure!
+
+
+def test_fetch_raw_messages_imap_searches_by_sender_and_uses_body_peek(monkeypatch):
+    from app.config import get_settings
+    from app.services import imap_reader
+
+    monkeypatch.setenv("IMAP_EMAIL", "inbox@gmail.com")
+    monkeypatch.setenv("IMAP_APP_PASSWORD", "abcd efgh ijkl mnop")
+    monkeypatch.setenv("IMAP_ALLOWED_SENDERS", "me@gmail.com")
+    get_settings.cache_clear()
+
+    calls = []
+
+    class FakeIMAP:
+        def __init__(self, host, port):
+            calls.append(("init", host, port))
+
+        def login(self, user, pwd):
+            calls.append(("login", user))
+
+        def select(self, folder, readonly=False):
+            calls.append(("select", folder, readonly))
+            return "OK", [b"1"]
+
+        def search(self, charset, *criteria):
+            calls.append(("search", charset, criteria))
+            return "OK", [b"42"]
+
+        def fetch(self, mid, spec):
+            calls.append(("fetch", mid, spec))
+            return "OK", [(b"42 (BODY[] {4})", b"test")]
+
+        def logout(self):
+            calls.append(("logout",))
+
+    monkeypatch.setattr(imap_reader.imaplib, "IMAP4_SSL", FakeIMAP)
+    msgs = imap_reader.fetch_raw_messages_imap(max_messages=5)
+    assert msgs == [b"test"]
+    assert ("select", "INBOX", True) in calls
+    assert ("search", None, ("FROM", '"me@gmail.com"')) in calls
+    assert ("fetch", b"42", "(BODY.PEEK[])") in calls
+    assert not any(c[0] == "search" and "ALL" in c[2] for c in calls)
+    get_settings.cache_clear()
+
