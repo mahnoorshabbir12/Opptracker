@@ -1,0 +1,162 @@
+"""Unit tests for v2.0.2 listing quality filters using real saved examples from Neon."""
+
+from datetime import date, datetime, timezone
+
+from app.models import Opportunity, Profile, RunLog
+from app.schemas import ExtractedOpportunity
+from app.services.daily_runner import (
+    build_search_queries,
+    execute_daily_run,
+    is_excluded_source_url,
+    is_single_opportunity_listing,
+)
+
+
+def test_excludes_social_video_forum_and_feed_urls():
+    excluded = [
+        "https://www.youtube.com/watch?v=T3J2E28_0zg",
+        "https://youtu.be/T3J2E28_0zg",
+        "https://www.instagram.com/reel/Dee94lAPEde",
+        "https://www.facebook.com/skolar.edu/posts/-switzerland-is-calling",
+        "https://www.linkedin.com/posts/findcollege-ai_international-internships",
+        "https://www.careervillage.org/questions/1026504/fully-funded-scholarships",
+        "https://fullyscholarships.com/exchange-programs/feed",
+    ]
+    for url in excluded:
+        assert is_excluded_source_url(url) is True, f"Expected excluded: {url}"
+
+    allowed = [
+        "https://openlab.cern/applications-open-for-the-2027-cern-openlab-summer-student-programme",
+        "https://jobs.standardchartered.com/job/Frankfurt-AI-Research-Internship-Programme",
+        "https://jobs.smartrecruiters.com/CERN/744000012345",
+    ]
+    for url in allowed:
+        assert is_excluded_source_url(url) is False, f"Expected allowed: {url}"
+
+
+def test_is_single_opportunity_listing_rejects_real_roundups_and_keeps_specific():
+    bad_examples = [
+        (
+            "https://fullyfundedscholarship.org/fully-funded-scholarships-computer-science-germany",
+            "Fully Funded Scholarships for Computer Science in Germany",
+        ),
+        (
+            "https://daadscholarship.com/switzerland-universities-scholarships-2027-for-international",
+            "Switzerland Universities Scholarships 2027 For Bachelor",
+        ),
+        (
+            "https://scholarshipclaude.com/blog/scholarships-in-switzerland",
+            "Fully Funded Scholarships in Switzerland 2027 for International Students",
+        ),
+        (
+            "https://www.iagora.com/work/en/internships/research/switzerland",
+            "Research Internships in Switzerland",
+        ),
+        (
+            "https://github.com/GreenyNg/research-opportunities",
+            "AI & STEM Research Internship Deadlines & Master Tracker",
+        ),
+        (
+            "https://www.youtube.com/watch?v=geCUbt4pHLw",
+            "YouTube",
+        ),
+        (
+            "https://www.instagram.com/reel/Dee94lAPEde",
+            "Instagram Reel",
+        ),
+    ]
+    for url, title in bad_examples:
+        ok, reason = is_single_opportunity_listing(url, title)
+        assert ok is False, f"Should reject roundup/social: {title} ({url}) got ok=True"
+        assert reason is not None
+
+    good_examples = [
+        (
+            "https://openlab.cern/applications-open-for-the-2027-cern-openlab-summer-student-programme",
+            "Applications open for the 2027 CERN openlab Summer Student Programme – CERN openlab",
+        ),
+        (
+            "https://jobs.standardchartered.com/job/Frankfurt-AI-Research-Internship-Programme",
+            "AI Research Internship Programme Germany 2027",
+        ),
+    ]
+    for url, title in good_examples:
+        ok, _ = is_single_opportunity_listing(url, title)
+        assert ok is True, f"Should keep specific opportunity: {title}"
+
+
+def test_queries_target_2027_cycle():
+    profile = Profile(
+        degree="BS Computer Science",
+        semester=5,
+        nationality="Pakistan",
+        skills=["Python"],
+        interests=["AI"],
+        target_countries=["Germany"],
+        documents_ready=[],
+    )
+    queries = build_search_queries(profile)
+    assert len(queries) == 8
+    assert all("2027" in q for q in queries)
+
+
+def test_execute_daily_run_skips_expired_and_roundups_and_keeps_missing_deadline_needs_review(db_session):
+    run = RunLog(started_at=datetime.now(timezone.utc), status="running", found=0, added=0, errors=[])
+    db_session.add(run)
+    db_session.commit()
+
+    def fake_search(_query):
+        return [
+            {"url": "https://www.youtube.com/watch?v=abc123"},
+            {"url": "https://example.org/expired-opp"},
+            {"url": "https://example.org/roundup-opp"},
+            {"url": "https://example.org/valid-no-deadline"},
+        ]
+
+    def fake_fetch(url):
+        return f"<html><body><h1>Page {url}</h1></body></html>"
+
+    def fake_extract(text, url):
+        if "expired" in url:
+            return ExtractedOpportunity(
+                title="Max Planck Summer Internship 2026",
+                type="internship",
+                deadline=date(2025, 11, 1),
+                eligibility={},
+                required_docs=["CV"],
+                skills_interests=["Python"],
+                url=url,
+            )
+        if "roundup" in url:
+            return ExtractedOpportunity(
+                title="Fully Funded Scholarships in Switzerland 2027",
+                type="scholarship",
+                deadline=date(2027, 6, 1),
+                eligibility={},
+                required_docs=["CV"],
+                skills_interests=["Python"],
+                url=url,
+            )
+        return ExtractedOpportunity(
+            title="ETH Summer Research Fellowship 2027",
+            type="research",
+            deadline=None,  # missing deadline → keep as needs_review, never guess
+            eligibility={"country": "Switzerland"},
+            required_docs=["CV"],
+            skills_interests=["Python"],
+            url=url,
+        )
+
+    finished = execute_daily_run(
+        db_session,
+        run.id,
+        search_fn=fake_search,
+        fetch_fn=fake_fetch,
+        extract_fn=fake_extract,
+    )
+    assert finished.status == "completed"
+    opps = db_session.query(Opportunity).all()
+    assert len(opps) == 1
+    assert opps[0].url == "https://example.org/valid-no-deadline"
+    assert opps[0].deadline is None
+    assert opps[0].status == "needs_review"

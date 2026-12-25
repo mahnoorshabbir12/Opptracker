@@ -98,6 +98,7 @@ export default function App() {
 
   // Approval note draft state
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [showClosed, setShowClosed] = useState(false);
 
   const flash = (kind: "ok" | "err", text: string) => {
     setBanner({ kind, text });
@@ -170,10 +171,9 @@ export default function App() {
   const grouped = useMemo(() => {
     const needsReview = opportunities.filter((o) => o.status === "needs_review");
     const active = opportunities.filter((o) => o.status === "new" || o.status === "accepted");
-    const closedOrSkipped = opportunities.filter(
-      (o) => o.status === "skipped" || o.status === "closed"
-    );
-    return { needsReview, active, closedOrSkipped };
+    const skipped = opportunities.filter((o) => o.status === "skipped");
+    const closed = opportunities.filter((o) => o.status === "closed");
+    return { needsReview, active, skipped, closed };
   }, [opportunities]);
 
   const pendingApprovals = actions.filter((a) => a.state === "pending").length;
@@ -615,14 +615,29 @@ export default function App() {
               )}
             </section>
 
-            {grouped.closedOrSkipped.length > 0 && (
+            {(grouped.skipped.length > 0 || grouped.closed.length > 0) && (
               <section className="space-y-3">
-                <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500">
-                  Skipped / Closed ({grouped.closedOrSkipped.length})
-                </h2>
-                <div className="space-y-3 opacity-80">
-                  {grouped.closedOrSkipped.map(renderOpportunityCard)}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500">
+                    Skipped ({grouped.skipped.length})
+                    {showClosed ? ` · Closed (${grouped.closed.length})` : ""}
+                  </h2>
+                  {grouped.closed.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowClosed((prev) => !prev)}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      {showClosed ? "Hide closed" : `Show closed (${grouped.closed.length})`}
+                    </button>
+                  )}
                 </div>
+                {(grouped.skipped.length > 0 || showClosed) && (
+                  <div className="space-y-3 opacity-80">
+                    {grouped.skipped.map(renderOpportunityCard)}
+                    {showClosed && grouped.closed.map(renderOpportunityCard)}
+                  </div>
+                )}
               </section>
             )}
           </div>

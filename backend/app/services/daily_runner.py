@@ -1,7 +1,7 @@
 """Tavily search and background daily opportunity discovery runner."""
 
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import logging
 import re
 from typing import Any
@@ -230,8 +230,81 @@ def get_manual_cooldown_seconds(db: Session, now: datetime | None = None) -> int
     return max(0, int(remaining) + (1 if remaining > int(remaining) else 0))
 
 
+# Social media, video, forum, and Q&A hosts excluded from Tavily search and discovery.
+EXCLUDED_SOCIAL_AND_VIDEO_HOSTS: tuple[str, ...] = (
+    "youtube.com",
+    "youtu.be",
+    "instagram.com",
+    "facebook.com",
+    "fb.watch",
+    "tiktok.com",
+    "twitter.com",
+    "x.com",
+    "linkedin.com",
+    "reddit.com",
+    "pinterest.com",
+    "quora.com",
+    "careervillage.org",
+    "medium.com",
+    "threads.net",
+    "snapchat.com",
+    "telegram.org",
+    "t.me",
+)
+
+# URL path patterns that indicate feeds/roundups rather than a single opportunity page.
+_NON_SINGLE_PATH_RE = re.compile(
+    r"(/feed/?$|/rss/?$|/tag/|/category/|/posts?/|/reel/|/watch\b|/questions?/)",
+    re.IGNORECASE,
+)
+
+# Title patterns that indicate roundups, trackers, lists, or generic social posts.
+_ROUNDUP_TITLE_RE = re.compile(
+    r"(\btop\s+\d+\b|\bbest\s+\d+\b|\b\d+\s+(fully\s+funded\s+)?(scholarships?|internships?|fellowships?|opportunities)\b|"
+    r"\bthe\s+(two|three|four|five|ten)\s+most\s+powerful\b|"
+    r"\bfully\s+funded\s+(scholarships?|internships?)\s+(for|in)\b|"
+    r"\buniversit(?:y|ies)\s+scholarships?\s+(?:20\d{2}\s+)?for\b|"
+    r"\bresearch\s+internships?\s+in\b|"
+    r"\bresearch\s+programs?\s+for\s+high\s+school\b|"
+    r"\bdeadlines?\s*&\s*master\s+tracker\b|\bmaster\s+tracker\b|"
+    r"\blist\s+of\s+(scholarships?|internships?|fellowships?)\b|"
+    r"\bis\s+calling\s+international\b|"
+    r"^(youtube|instagram(\s+reel)?|facebook|tiktok|linkedin|n/a|unknown\s+opportunity|untitled)$)",
+    re.IGNORECASE,
+)
+
+
+def is_excluded_source_url(url: str) -> bool:
+    """Return True if URL belongs to a social, video, forum, or feed/roundup path."""
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host:
+        return True
+    if any(host == blocked or host.endswith(f".{blocked}") for blocked in EXCLUDED_SOCIAL_AND_VIDEO_HOSTS):
+        return True
+    if _NON_SINGLE_PATH_RE.search(parsed.path or ""):
+        return True
+    return False
+
+
+def is_single_opportunity_listing(url: str, title: str) -> tuple[bool, str | None]:
+    """Check whether `(url, title)` looks like one specific opportunity page."""
+    if is_excluded_source_url(url):
+        return False, "Excluded social/video/forum/feed URL"
+    cleaned_title = (title or "").strip()
+    if not cleaned_title:
+        return False, "Empty title"
+    if _ROUNDUP_TITLE_RE.search(cleaned_title):
+        return False, f"Roundup/social title: {cleaned_title[:80]}"
+    # Tracker repositories on GitHub are roundups, not single opportunities
+    host = (urlparse(url).hostname or "").lower()
+    if host == "github.com":
+        return False, "GitHub tracker/repo rather than a single opportunity page"
+    return True, None
+
+
 def build_search_queries(profile: Profile) -> list[str]:
-    """Build at most 8 focused discovery queries from non-sensitive profile fields."""
+    """Build at most 8 focused 2027-cycle discovery queries from non-sensitive profile fields."""
     degree = profile.degree or "undergraduate computer science"
     countries = list(profile.target_countries or [])[:2]
     country_hint = f" {' '.join(countries)}" if countries else ""
@@ -239,27 +312,32 @@ def build_search_queries(profile: Profile) -> list[str]:
     skill_hint = " ".join(list(profile.skills or [])[:2])
 
     queries = [
-        f"fully funded scholarship {degree}{country_hint} 2027 deadline",
-        f"research internship {degree} {interest_hint}{country_hint} apply",
-        f"undergraduate research programme {skill_hint}{country_hint} 2027",
-        f"fully funded exchange program {degree}{country_hint} applications open",
-        f"summer internship {skill_hint} international students 2027",
-        f"global fellowship scholarship {interest_hint} deadline 2027",
-        f"paid research fellowship {degree} remote OR{country_hint}",
-        f"funded summer school {interest_hint} students apply 2027",
+        f"fully funded scholarship {degree}{country_hint} 2027 application deadline",
+        f"research internship {degree} {interest_hint}{country_hint} 2027 apply",
+        f"undergraduate research programme {skill_hint}{country_hint} 2027 deadline",
+        f"fully funded exchange program {degree}{country_hint} 2027 applications open",
+        f"summer internship {skill_hint} international students 2027 deadline",
+        f"global fellowship scholarship {interest_hint} 2027 official apply",
+        f"paid research fellowship {degree} 2027{country_hint} deadline",
+        f"funded summer school {interest_hint} students 2027 apply",
     ]
     return [q.strip() for q in queries[:MAX_SEARCHES_PER_RUN]]
 
 
 def tavily_search(query: str, max_results: int = 5) -> list[dict[str, Any]]:
-    """Search the web via Tavily API (never called with write tools)."""
+    """Search the web via Tavily API, excluding video/social/forum hosts."""
     settings = get_settings()
     if not settings.tavily_api_key:
         raise RuntimeError("TAVILY_API_KEY is not configured.")
     from tavily import TavilyClient
 
     client = TavilyClient(api_key=settings.tavily_api_key)
-    response = client.search(query=query, max_results=max_results, search_depth="basic")
+    response = client.search(
+        query=query,
+        max_results=max_results,
+        search_depth="basic",
+        exclude_domains=list(EXCLUDED_SOCIAL_AND_VIDEO_HOSTS),
+    )
     return list(response.get("results") or [])
 
 
@@ -364,6 +442,8 @@ def execute_daily_run(
                 url = str(item.get("url") or "").strip()
                 if not url or url in known_urls:
                     continue
+                if is_excluded_source_url(url):
+                    continue
                 found += 1
                 known_urls.add(url)
 
@@ -383,6 +463,16 @@ def execute_daily_run(
                     continue
                 except Exception as exc:
                     errors.append(f"Failed listing {url}: {exc}")
+                    continue
+
+                is_specific, skip_reason = is_single_opportunity_listing(url, extracted.title)
+                if not is_specific:
+                    logger.info("Skipping non-specific listing %s: %s", url, skip_reason)
+                    continue
+
+                # Skip listings whose deadline has already passed (never store dead items)
+                if extracted.deadline is not None and extracted.deadline < date.today():
+                    logger.info("Skipping expired listing %s (deadline=%s)", url, extracted.deadline)
                     continue
 
                 evaluated = evaluate_opportunity(
