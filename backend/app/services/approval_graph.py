@@ -2,12 +2,25 @@
 
 from contextlib import contextmanager
 from typing import Any, TypedDict
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from app.config import get_settings
+
+
+def build_pg_checkpointer_uri(database_url: str) -> str:
+    """Convert SQLAlchemy URL to libpq URI with TCP keepalives for Neon SSL stability."""
+    pg_uri = database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+    parsed = urlparse(pg_uri)
+    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    params.setdefault("keepalives", "1")
+    params.setdefault("keepalives_idle", "30")
+    params.setdefault("keepalives_interval", "10")
+    params.setdefault("keepalives_count", "5")
+    return urlunparse(parsed._replace(query=urlencode(params)))
 
 
 class ApprovalState(TypedDict, total=False):
@@ -75,7 +88,7 @@ def _open_checkpointer(explicit_checkpointer=None):
             yield _MEMORY_CHECKPOINTER
             return
 
-        pg_uri = url.replace("postgresql+psycopg://", "postgresql://", 1)
+        pg_uri = build_pg_checkpointer_uri(url)
         with PostgresSaver.from_conn_string(pg_uri) as saver:
             if not _PG_SETUP_DONE:
                 saver.setup()

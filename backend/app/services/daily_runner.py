@@ -431,13 +431,39 @@ def execute_daily_run(
         except Exception as exc:
             errors.append(f"Email reminder error: {exc}")
     finally:
-        run.found = found
-        run.added = added
-        run.searches_used = searches_used
-        run.errors = errors
-        run.status = "completed"
-        run.finished_at = _utcnow()
-        db.commit()
-        db.refresh(run)
+        from sqlalchemy.exc import OperationalError
+
+        try:
+            run.found = found
+            run.added = added
+            run.searches_used = searches_used
+            run.errors = errors
+            run.status = "completed"
+            run.finished_at = _utcnow()
+            db.commit()
+            db.refresh(run)
+        except OperationalError:
+            # Neon SSL connection dropped mid-run: roll back dead session and record
+            # final status on a fresh connection so RunLog never stays stuck in "running".
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            from app.db import SessionLocal
+
+            fresh = SessionLocal()
+            try:
+                fresh_run = fresh.query(RunLog).filter(RunLog.id == run_id).first()
+                if fresh_run is not None:
+                    fresh_run.found = found
+                    fresh_run.added = added
+                    fresh_run.searches_used = searches_used
+                    fresh_run.errors = errors
+                    fresh_run.status = "completed"
+                    fresh_run.finished_at = _utcnow()
+                    fresh.commit()
+                    run = fresh_run
+            finally:
+                fresh.close()
 
     return run

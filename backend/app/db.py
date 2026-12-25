@@ -16,9 +16,19 @@ engine_kwargs: dict = {"pool_pre_ping": True}
 if db_url.startswith("sqlite"):
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
-    # Conservative pool sizing for Render free + Neon free tiers
+    # Conservative pool sizing + idle recycling + TCP keepalives for Neon Postgres.
+    # Prevents "SSL SYSCALL error" / "server closed the connection unexpectedly" after
+    # long HTTP fetches or Groq rate-limit waits.
     engine_kwargs["pool_size"] = 5
     engine_kwargs["max_overflow"] = 5
+    engine_kwargs["pool_recycle"] = 240  # recycle before Neon's idle timeout
+    engine_kwargs["pool_use_lifo"] = True
+    engine_kwargs["connect_args"] = {
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    }
 
 engine = create_engine(db_url, **engine_kwargs)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
