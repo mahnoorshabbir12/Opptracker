@@ -1,3 +1,9 @@
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+}
+
 export interface Profile {
   id: string;
   degree: string;
@@ -106,11 +112,16 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
 }
 
 export const api = {
-  authStatus: () => apiRequest<{ authenticated: boolean }>("/api/auth-status"),
-  login: (password: string) =>
-    apiRequest<{ authenticated: boolean }>("/api/login", {
+  authStatus: () => apiRequest<{ authenticated: boolean; user?: AuthUser | null }>("/api/auth-status"),
+  signup: (payload: { name: string; email: string; password: string }) =>
+    apiRequest<{ authenticated: boolean; user: AuthUser }>("/api/signup", {
       method: "POST",
-      body: JSON.stringify({ password }),
+      body: JSON.stringify(payload),
+    }),
+  login: (password: string, email?: string) =>
+    apiRequest<{ authenticated: boolean; user?: AuthUser }>("/api/login", {
+      method: "POST",
+      body: JSON.stringify(email ? { email, password } : { password }),
     }),
   logout: () => apiRequest<{ authenticated: boolean }>("/api/logout", { method: "POST" }),
 

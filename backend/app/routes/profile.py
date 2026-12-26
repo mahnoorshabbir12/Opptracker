@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
-from app.auth import require_auth
+from app.auth import get_session_payload, require_auth
 from app.db import get_db
 from app.models import Profile
 from app.schemas import ProfilePayload, ProfileResponse
@@ -11,6 +11,12 @@ router = APIRouter(
     tags=["profile"],
     dependencies=[Depends(require_auth)],
 )
+
+
+def _session_user_id(request: Request) -> str | None:
+    payload = get_session_payload(request) or {}
+    uid = payload.get("user_id")
+    return str(uid) if uid else None
 
 
 def _to_response(profile: Profile) -> ProfileResponse:
@@ -30,10 +36,16 @@ def _to_response(profile: Profile) -> ProfileResponse:
     )
 
 
-def get_or_create_profile(db: Session) -> Profile:
-    profile = db.query(Profile).first()
+def get_or_create_profile(db: Session, user_id: str | None = None) -> Profile:
+    query = db.query(Profile)
+    if user_id is None:
+        query = query.filter(Profile.user_id.is_(None))
+    else:
+        query = query.filter(Profile.user_id == user_id)
+    profile = query.first()
     if profile is None:
         profile = Profile(
+            user_id=user_id,
             degree="",
             semester=1,
             cgpa=None,
@@ -50,14 +62,14 @@ def get_or_create_profile(db: Session) -> Profile:
 
 
 @router.get("/profile")
-def get_profile(db: Session = Depends(get_db)) -> dict:
-    profile = get_or_create_profile(db)
+def get_profile(request: Request, db: Session = Depends(get_db)) -> dict:
+    profile = get_or_create_profile(db, user_id=_session_user_id(request))
     return {"data": _to_response(profile).model_dump(mode="json")}
 
 
 @router.put("/profile")
-def update_profile(payload: ProfilePayload, db: Session = Depends(get_db)) -> dict:
-    profile = get_or_create_profile(db)
+def update_profile(payload: ProfilePayload, request: Request, db: Session = Depends(get_db)) -> dict:
+    profile = get_or_create_profile(db, user_id=_session_user_id(request))
     profile.degree = payload.degree
     profile.semester = payload.semester
     profile.cgpa = payload.cgpa

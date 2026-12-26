@@ -402,6 +402,7 @@ def execute_daily_run(
     db: Session,
     run_id: str,
     *,
+    user_id: str | None = None,
     search_fn=None,
     fetch_fn=None,
     extract_fn=None,
@@ -415,9 +416,15 @@ def execute_daily_run(
     active_fetch = fetch_fn or fetch_public_page
     active_extract = extract_fn or extract_opportunity_from_text
 
-    profile = db.query(Profile).first()
+    prof_query = db.query(Profile)
+    if user_id is None:
+        prof_query = prof_query.filter(Profile.user_id.is_(None))
+    else:
+        prof_query = prof_query.filter(Profile.user_id == user_id)
+    profile = prof_query.first()
     if profile is None:
         profile = Profile(
+            user_id=user_id,
             degree="",
             semester=1,
             cgpa=None,
@@ -442,7 +449,12 @@ def execute_daily_run(
         "documents_ready": list(profile.documents_ready or []),
     }
 
-    known_urls = {row[0] for row in db.query(Opportunity.url).all()}
+    opp_scope = db.query(Opportunity.url)
+    if user_id is None:
+        opp_scope = opp_scope.filter(Opportunity.user_id.is_(None))
+    else:
+        opp_scope = opp_scope.filter(Opportunity.user_id == user_id)
+    known_urls = {row[0] for row in opp_scope.all()}
     errors: list[str] = []
     found = 0
     added = 0
@@ -525,6 +537,7 @@ def execute_daily_run(
                 )
 
                 opp = Opportunity(
+                    user_id=user_id,
                     url=url,
                     title=extracted.title,
                     type=extracted.type,
@@ -538,6 +551,9 @@ def execute_daily_run(
                 db.add(opp)
                 db.commit()
                 added += 1
+                run.found = found
+                run.added = added
+                db.commit()
 
         # v2 Feature 4: Read new allowlisted forwarded emails from dedicated IMAP inbox
         try:

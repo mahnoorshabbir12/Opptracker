@@ -26,7 +26,7 @@ def test_search_now_requires_auth(client):
 def test_search_now_lock_and_cooldown(client, db_session, monkeypatch):
     import app.routes.search_now as sn_routes
 
-    monkeypatch.setattr(sn_routes, "_run_manual_in_background", lambda run_id: None)
+    monkeypatch.setattr(sn_routes, "_run_manual_in_background", lambda run_id, user_id=None: None)
     _login(client)
 
     first = client.post("/api/search-now")
@@ -58,7 +58,7 @@ def test_search_now_lock_and_cooldown(client, db_session, monkeypatch):
 def test_shared_daily_tavily_quota_blocks_when_16_used(client, db_session, monkeypatch):
     import app.routes.search_now as sn_routes
 
-    monkeypatch.setattr(sn_routes, "_run_manual_in_background", lambda run_id: None)
+    monkeypatch.setattr(sn_routes, "_run_manual_in_background", lambda run_id, user_id=None: None)
     _login(client)
 
     now = datetime.now(timezone.utc)
@@ -119,3 +119,56 @@ def test_persistent_groq_daily_token_usage(db_session):
     assert total == 1500
     with pytest.raises(DailyBudgetExhaustedError):
         consume_daily_groq_tokens(db_session, 600, daily_limit=2000)
+
+
+def test_search_now_scopes_results_to_user_and_reports_live_progress(client, db_session, monkeypatch):
+    from app.models import Opportunity, User
+    from app.schemas import ExtractedOpportunity
+    from app.services.daily_runner import execute_daily_run
+
+    signup = client.post(
+        "/api/signup",
+        json={"name": "Scout", "email": "scout@example.com", "password": "scout-password-1"},
+    )
+    assert signup.status_code == 201
+    user_id = signup.json()["data"]["user"]["id"]
+
+    run = RunLog(
+        trigger="manual",
+        status="running",
+        searches_used=0,
+        started_at=datetime.now(timezone.utc),
+        finished_at=None,
+        found=0,
+        added=0,
+        errors=[],
+    )
+    db_session.add(run)
+    db_session.commit()
+
+    execute_daily_run(
+        db_session,
+        run.id,
+        user_id=user_id,
+        search_fn=lambda _q: [{"url": "https://openlab.cern/test-scout-2027"}],
+        fetch_fn=lambda _u: "<html><body><h1>CERN Scout Programme 2027</h1></body></html>",
+        extract_fn=lambda text, url: ExtractedOpportunity(
+            title="CERN Scout Programme 2027",
+            type="internship",
+            deadline="2027-06-01",
+            eligibility={},
+            required_docs=["CV"],
+            skills_interests=["Python"],
+            url=url,
+        ),
+    )
+
+    opps = db_session.query(Opportunity).filter(Opportunity.user_id == user_id).all()
+    assert len(opps) == 1
+    assert opps[0].user_id == user_id
+
+    st = client.get("/api/search-now/status").json()["data"]
+    assert st["daily_searches_used"] >= 1
+    assert st["run"]["searches_used"] >= 1
+    assert st["run"]["added"] == 1
+

@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.auth import require_auth
+from app.auth import get_session_payload, require_auth
 from app.db import get_db
 from app.models import Action, Opportunity
 from app.schemas import ActionDecisionRequest, ActionResponse
@@ -13,6 +13,12 @@ router = APIRouter(
     tags=["actions"],
     dependencies=[Depends(require_auth)],
 )
+
+
+def _session_user_id(request: Request) -> str | None:
+    payload = get_session_payload(request) or {}
+    uid = payload.get("user_id")
+    return str(uid) if uid else None
 
 
 def _to_response(action: Action) -> ActionResponse:
@@ -32,8 +38,14 @@ def _to_response(action: Action) -> ActionResponse:
 
 
 @router.get("/actions")
-def list_actions(db: Session = Depends(get_db)) -> dict:
-    actions = db.query(Action).order_by(Action.created_at.desc()).all()
+def list_actions(request: Request, db: Session = Depends(get_db)) -> dict:
+    user_id = _session_user_id(request)
+    query = db.query(Action).join(Opportunity, Action.opportunity_id == Opportunity.id)
+    if user_id is None:
+        query = query.filter(Opportunity.user_id.is_(None))
+    else:
+        query = query.filter(Opportunity.user_id == user_id)
+    actions = query.order_by(Action.created_at.desc()).all()
     return {"data": {"items": [_to_response(a).model_dump(mode="json") for a in actions]}}
 
 
@@ -41,9 +53,20 @@ def list_actions(db: Session = Depends(get_db)) -> dict:
 def decide_action(
     action_id: str,
     payload: ActionDecisionRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> dict:
-    action = db.query(Action).filter(Action.id == action_id).first()
+    user_id = _session_user_id(request)
+    query = (
+        db.query(Action)
+        .join(Opportunity, Action.opportunity_id == Opportunity.id)
+        .filter(Action.id == action_id)
+    )
+    if user_id is None:
+        query = query.filter(Opportunity.user_id.is_(None))
+    else:
+        query = query.filter(Opportunity.user_id == user_id)
+    action = query.first()
     if action is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Action not found")
 

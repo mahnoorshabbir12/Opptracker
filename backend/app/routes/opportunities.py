@@ -1,14 +1,26 @@
 from datetime import date
 import hashlib
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.auth import require_auth
+from app.auth import get_session_payload, require_auth
 from app.db import get_db
 from app.models import Opportunity, Profile, RunLog
 from app.routes.profile import get_or_create_profile
+
+
+def _session_user_id(request: Request) -> str | None:
+    payload = get_session_payload(request) or {}
+    uid = payload.get("user_id")
+    return str(uid) if uid else None
+
+
+def _scope_opps(query, user_id: str | None):
+    if user_id is None:
+        return query.filter(Opportunity.user_id.is_(None))
+    return query.filter(Opportunity.user_id == user_id)
 from app.schemas import OpportunityCreateRequest, OpportunityPatchRequest, OpportunityResponse
 from app.services.extractor import (
     DailyBudgetExhaustedError,
@@ -70,11 +82,13 @@ def _opp_to_response(opp: Opportunity, profile: Profile) -> OpportunityResponse:
 
 @router.get("/opportunities")
 def list_opportunities(
+    request: Request,
     status_filter: str | None = Query(default=None, alias="status"),
     db: Session = Depends(get_db),
 ) -> dict:
-    profile = get_or_create_profile(db)
-    query = db.query(Opportunity)
+    user_id = _session_user_id(request)
+    profile = get_or_create_profile(db, user_id=user_id)
+    query = _scope_opps(db.query(Opportunity), user_id)
     if status_filter:
         query = query.filter(Opportunity.status == status_filter)
     opps = query.order_by(Opportunity.score.desc().nullslast(), Opportunity.deadline.asc().nullslast()).all()
@@ -93,7 +107,12 @@ def list_opportunities(
 
 
 @router.post("/opportunities", status_code=status.HTTP_201_CREATED)
-def create_opportunity(payload: OpportunityCreateRequest, db: Session = Depends(get_db)) -> dict:
+def create_opportunity(
+    payload: OpportunityCreateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict:
+    user_id = _session_user_id(request)
     raw_url = (payload.url or "").strip()
     raw_text = (payload.text or "").strip()
     if not raw_url and not raw_text:
@@ -117,7 +136,7 @@ def create_opportunity(payload: OpportunityCreateRequest, db: Session = Depends(
 
     canonical_url = raw_url or f"pasted://{hashlib.sha256(raw_text.encode('utf-8')).hexdigest()[:16]}"
 
-    existing = db.query(Opportunity).filter(Opportunity.url == canonical_url).first()
+    existing = _scope_opps(db.query(Opportunity).filter(Opportunity.url == canonical_url), user_id).first()
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -134,7 +153,7 @@ def create_opportunity(payload: OpportunityCreateRequest, db: Session = Depends(
             detail=f"Extraction failed: {exc}",
         ) from exc
 
-    profile = get_or_create_profile(db)
+    profile = get_or_create_profile(db, user_id=user_id)
     profile_dict = _profile_to_dict(profile)
     evaluated = evaluate_opportunity(
         deadline=extracted.deadline,
@@ -145,6 +164,7 @@ def create_opportunity(payload: OpportunityCreateRequest, db: Session = Depends(
     )
 
     opp = Opportunity(
+        user_id=user_id,
         url=canonical_url,
         title=extracted.title,
         type=extracted.type,
@@ -173,9 +193,11 @@ def create_opportunity(payload: OpportunityCreateRequest, db: Session = Depends(
 def patch_opportunity(
     opp_id: str,
     payload: OpportunityPatchRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> dict:
-    opp = db.query(Opportunity).filter(Opportunity.id == opp_id).first()
+    user_id = _session_user_id(request)
+    opp = _scope_opps(db.query(Opportunity).filter(Opportunity.id == opp_id), user_id).first()
     if opp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
 
@@ -187,7 +209,7 @@ def patch_opportunity(
     if payload.status is not None:
         opp.status = payload.status
 
-    profile = get_or_create_profile(db)
+    profile = get_or_create_profile(db, user_id=user_id)
     evaluated = evaluate_opportunity(
         deadline=opp.deadline,
         eligibility_rules=dict(opp.eligibility or {}),

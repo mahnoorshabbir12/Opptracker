@@ -1,9 +1,9 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
-from app.auth import require_auth
+from app.auth import get_session_payload, require_auth
 from app.db import SessionLocal, get_db
 from app.models import RunLog
 from app.services.daily_runner import (
@@ -21,19 +21,30 @@ router = APIRouter(
 )
 
 
-def _run_manual_in_background(run_id: str) -> None:
+def _session_user_id(request: Request) -> str | None:
+    payload = get_session_payload(request) or {}
+    uid = payload.get("user_id")
+    return str(uid) if uid else None
+
+
+def _run_manual_in_background(run_id: str, user_id: str | None = None) -> None:
     db = SessionLocal()
     try:
-        execute_daily_run(db, run_id)
+        execute_daily_run(db, run_id, user_id=user_id)
     finally:
-        db.close()
+        try:
+            db.close()
+        except Exception:
+            pass
 
 
 @router.post("/search-now", status_code=status.HTTP_202_ACCEPTED)
 def trigger_search_now(
+    request: Request,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> dict:
+    user_id = _session_user_id(request)
     active = find_active_run(db)
     if active is not None:
         raise HTTPException(
@@ -70,7 +81,7 @@ def trigger_search_now(
     db.commit()
     db.refresh(run)
 
-    background_tasks.add_task(_run_manual_in_background, run.id)
+    background_tasks.add_task(_run_manual_in_background, run.id, user_id)
     return {"data": {"run_id": run.id, "status": "running", "trigger": "manual"}}
 
 

@@ -4,13 +4,19 @@ import hashlib
 import hmac
 import json
 import math
+import secrets
 import time
 
-from fastapi import HTTPException, Request, Response, status
+from fastapi import Depends, HTTPException, Request, Response, status
+from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
+from app.db import get_db
 
 SESSION_COOKIE_NAME = "opptracker_session"
+_SCRYPT_N = 16384
+_SCRYPT_R = 8
+_SCRYPT_P = 1
 
 
 class LoginRateLimiter:
@@ -86,47 +92,81 @@ def _sign(payload_b64: str, secret: str) -> str:
     return _b64_encode(digest)
 
 
+def hash_password(password: str) -> str:
+    """Hash a password with stdlib scrypt and a random 16-byte salt."""
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=_SCRYPT_N,
+        r=_SCRYPT_R,
+        p=_SCRYPT_P,
+    )
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${_b64_encode(salt)}${_b64_encode(derived)}"
+
+
+def verify_password_hash(password: str, stored_hash: str) -> bool:
+    """Verify a password against a stored scrypt hash in constant time."""
+    parts = stored_hash.split("$")
+    if len(parts) != 6 or parts[0] != "scrypt":
+        return False
+    try:
+        n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        salt = _b64_decode(parts[4])
+        expected = _b64_decode(parts[5])
+    except (ValueError, TypeError):
+        return False
+    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p)
+    return hmac.compare_digest(derived, expected)
+
+
 def verify_password(candidate: str, expected: str) -> bool:
-    """Constant-time password comparison to avoid timing side channels."""
+    """Constant-time comparison to avoid timing side channels."""
     return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
-def create_session_token(settings: Settings) -> str:
+def create_session_token(settings: Settings, user_id: str | None = None) -> str:
     """Create a stateless HMAC-SHA256 signed session token: `<payload>.<sig>`."""
-    payload = {
+    payload: dict = {
         "authenticated": True,
         "exp": int(time.time()) + settings.session_max_age_seconds,
     }
+    if user_id is not None:
+        payload["user_id"] = user_id
     payload_b64 = _b64_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     signature = _sign(payload_b64, settings.session_secret)
     return f"{payload_b64}.{signature}"
 
 
-def verify_session_token(token: str, settings: Settings) -> bool:
-    """Verify HMAC signature (constant-time) and expiration of a session token."""
+def decode_session_token(token: str, settings: Settings) -> dict | None:
+    """Verify HMAC signature (constant-time) and expiration, returning payload or None."""
     parts = token.split(".")
     if len(parts) != 2:
-        return False
+        return None
     payload_b64, sig_b64 = parts
     expected_sig = _sign(payload_b64, settings.session_secret)
     if not hmac.compare_digest(sig_b64, expected_sig):
-        return False
+        return None
 
     try:
         payload = json.loads(_b64_decode(payload_b64).decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
-        return False
+        return None
 
     if not isinstance(payload, dict) or payload.get("authenticated") is not True:
-        return False
+        return None
     exp = payload.get("exp")
     if not isinstance(exp, int) or exp < int(time.time()):
-        return False
-    return True
+        return None
+    return payload
 
 
-def set_session_cookie(response: Response, settings: Settings) -> None:
-    token = create_session_token(settings)
+def verify_session_token(token: str, settings: Settings) -> bool:
+    return decode_session_token(token, settings) is not None
+
+
+def set_session_cookie(response: Response, settings: Settings, user_id: str | None = None) -> None:
+    token = create_session_token(settings, user_id=user_id)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -148,12 +188,16 @@ def clear_session_cookie(response: Response, settings: Settings) -> None:
     )
 
 
-def is_authenticated(request: Request, settings: Settings | None = None) -> bool:
+def get_session_payload(request: Request, settings: Settings | None = None) -> dict | None:
     cfg = settings or get_settings()
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if not token:
-        return False
-    return verify_session_token(token, cfg)
+        return None
+    return decode_session_token(token, cfg)
+
+
+def is_authenticated(request: Request, settings: Settings | None = None) -> bool:
+    return get_session_payload(request, settings) is not None
 
 
 def require_auth(request: Request) -> None:
@@ -163,3 +207,22 @@ def require_auth(request: Request) -> None:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
+
+
+def get_current_user(request: Request, db: Session = Depends(get_db)):
+    """Return the authenticated User row for multi-user scoped endpoints."""
+    from app.models import User
+
+    payload = get_session_payload(request)
+    if not payload or not payload.get("user_id"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    user = db.query(User).filter(User.id == str(payload["user_id"])).first()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    return user

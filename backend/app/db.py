@@ -40,4 +40,8 @@ def get_db() -> Generator[Session, None, None]:
     try:
         yield db
     finally:
-        db.close()
+        try:
+            db.close()
+        except Exception:
+            # Neon SSL sockets can abort mid-teardown; don't turn a completed request into a 500.
+            pass

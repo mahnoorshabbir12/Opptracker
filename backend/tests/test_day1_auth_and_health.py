@@ -68,7 +68,14 @@ def test_login_rate_limiting(client):
 
 
 def test_opportunity_unique_url_and_status_constraint(db_session):
+    from app.models import User
+
+    owner = User(email="owner@example.com", name="Owner", password_hash="scrypt$test")
+    db_session.add(owner)
+    db_session.flush()
+
     opp1 = Opportunity(
+        user_id=owner.id,
         url="https://example.org/fellowship",
         title="Example Fellowship",
         type="scholarship",
@@ -80,6 +87,7 @@ def test_opportunity_unique_url_and_status_constraint(db_session):
     db_session.commit()
 
     duplicate = Opportunity(
+        user_id=owner.id,
         url="https://example.org/fellowship",
         title="Duplicate Fellowship",
         type="scholarship",
@@ -93,6 +101,7 @@ def test_opportunity_unique_url_and_status_constraint(db_session):
     db_session.rollback()
 
     bad_status = Opportunity(
+        user_id=owner.id,
         url="https://example.org/bad-status",
         title="Bad Status",
         type="internship",

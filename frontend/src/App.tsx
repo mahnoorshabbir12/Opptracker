@@ -1,7 +1,9 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { ActionItem, DocumentItem, Opportunity, Profile, SearchRunStatus, api } from "./api";
+import { ActionItem, AuthUser, DocumentItem, Opportunity, Profile, SearchRunStatus, api } from "./api";
+import LandingPage from "./LandingPage";
 
 type AuthState = "loading" | "unauthenticated" | "authenticated";
+type AuthView = "landing" | "login" | "signup";
 type Tab = "shortlist" | "approvals" | "add" | "profile";
 
 function csvToList(value: string): string[] {
@@ -23,36 +25,62 @@ function formatLastRun(iso: string | null): string {
   });
 }
 
+function BrandMark({ size = "md" }: { size?: "sm" | "md" }) {
+  const box = size === "sm" ? "h-8 w-8 rounded-lg" : "h-10 w-10 rounded-xl";
+  const icon = size === "sm" ? "h-4 w-4" : "h-5 w-5";
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center justify-center bg-gradient-to-br from-orange-500 to-orange-600 text-white shadow-sm shadow-orange-200 ${box}`}
+      aria-hidden="true"
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" className={icon}>
+        <circle cx="12" cy="12" r="8" />
+        <polygon points="10 10 16 8 14 14 8 16 10 10" fill="currentColor" fillOpacity="0.25" />
+      </svg>
+    </span>
+  );
+}
+
 function DaysBadge({ daysLeft }: { daysLeft: number | null }) {
   if (daysLeft === null) {
     return (
-      <div className="flex h-16 w-16 shrink-0 flex-col items-center justify-center rounded-xl bg-amber-50 text-amber-700">
+      <div className="flex h-16 w-16 shrink-0 flex-col items-center justify-center rounded-xl border border-amber-200/80 bg-amber-50 text-amber-800">
         <span className="text-xl font-bold leading-none">?</span>
-        <span className="mt-1 text-[10px] font-medium uppercase tracking-wide">TBD</span>
+        <span className="mt-1 text-[10px] font-semibold uppercase tracking-wide">TBD</span>
       </div>
     );
   }
   const urgent = daysLeft <= 7 && daysLeft >= 0;
   const closed = daysLeft < 0;
   const tone = closed
-    ? "bg-slate-100 text-slate-500"
+    ? "border border-stone-200 bg-stone-100 text-stone-400"
     : urgent
-      ? "bg-blue-600 text-white"
-      : "bg-blue-50 text-blue-700";
+      ? "bg-gradient-to-br from-orange-500 to-orange-600 text-white shadow-sm shadow-orange-200"
+      : "border border-orange-200/80 bg-orange-50 text-orange-700";
 
   return (
     <div className={`flex h-16 w-16 shrink-0 flex-col items-center justify-center rounded-xl ${tone}`}>
       <span className="text-2xl font-bold leading-none">{closed ? "—" : daysLeft}</span>
-      <span className="mt-1 text-[10px] font-medium uppercase tracking-wide">
+      <span className="mt-1 text-[10px] font-semibold uppercase tracking-wide">
         {closed ? "closed" : daysLeft === 1 ? "day" : "days"}
       </span>
     </div>
   );
 }
 
+const inputClass =
+  "w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 placeholder:text-stone-400 outline-none transition focus:border-orange-500 focus:ring-2 focus:ring-orange-100";
+
 export default function App() {
   const [authState, setAuthState] = useState<AuthState>("loading");
+  const [authView, setAuthView] = useState<AuthView>("landing");
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [loginEmail, setLoginEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [signupName, setSignupName] = useState("");
+  const [signupEmail, setSignupEmail] = useState("");
+  const [signupPassword, setSignupPassword] = useState("");
+  const [signupConfirm, setSignupConfirm] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -85,6 +113,14 @@ export default function App() {
   const [searchStatus, setSearchStatus] = useState<SearchRunStatus | null>(null);
   const [startingSearch, setStartingSearch] = useState(false);
 
+  // Loading & error states (never disguise fetch failures as empty lists)
+  const [dataLoading, setDataLoading] = useState(false);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [docsError, setDocsError] = useState<string | null>(null);
+  const [actionsError, setActionsError] = useState<string | null>(null);
+  const [lastKnownAdded, setLastKnownAdded] = useState(0);
+
   // v2: Documents state
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [docType, setDocType] = useState("cv");
@@ -105,14 +141,45 @@ export default function App() {
     window.setTimeout(() => setBanner(null), 4000);
   };
 
-  const loadAllData = useCallback(async () => {
+  const refreshOpportunities = useCallback(async () => {
     try {
-      const [oppData, profData] = await Promise.all([
-        api.listOpportunities(),
-        api.getProfile(),
-      ]);
+      const oppData = await api.listOpportunities();
       setOpportunities(oppData.items);
       setLastRunAt(oppData.last_run_at);
+      setDataError(null);
+    } catch (err) {
+      setDataError(err instanceof Error ? err.message : "Failed to load opportunities");
+    }
+  }, []);
+
+  const loadAllData = useCallback(async () => {
+    setDataLoading(true);
+    setDataError(null);
+    setStatusError(null);
+    setDocsError(null);
+    setActionsError(null);
+
+    const [oppRes, profRes, statusRes, docsRes, actionsRes] = await Promise.allSettled([
+      api.listOpportunities(),
+      api.getProfile(),
+      api.searchNowStatus(),
+      api.listDocuments(),
+      api.listActions(),
+    ]);
+
+    if (oppRes.status === "fulfilled") {
+      setOpportunities(oppRes.value.items);
+      setLastRunAt(oppRes.value.last_run_at);
+    } else {
+      setDataError(
+        oppRes.reason instanceof Error
+          ? oppRes.reason.message
+          : "Failed to load shortlist from server."
+      );
+    }
+
+    if (profRes.status === "fulfilled") {
+      const profData = profRes.value;
       setProfile(profData);
       setDegree(profData.degree);
       setSemester(String(profData.semester));
@@ -124,39 +191,98 @@ export default function App() {
       setDocsText(profData.documents_ready.join(", "));
       setEmailRemindersEnabled(Boolean(profData.email_reminders_enabled));
       setReminderEmail(profData.reminder_email ?? "");
-    } catch (err) {
-      flash("err", err instanceof Error ? err.message : "Failed to load data");
+    } else {
+      flash(
+        "err",
+        profRes.reason instanceof Error ? profRes.reason.message : "Failed to load profile."
+      );
     }
 
-    api
-      .searchNowStatus()
-      .then((res) => setSearchStatus(res))
-      .catch(() => {});
+    if (statusRes.status === "fulfilled") {
+      setSearchStatus(statusRes.value);
+      setLastKnownAdded(statusRes.value.run?.added ?? 0);
+    } else {
+      setStatusError(
+        statusRes.reason instanceof Error
+          ? statusRes.reason.message
+          : "Could not load search status."
+      );
+    }
 
-    api
-      .listDocuments()
-      .then((res) => setDocuments(res.items))
-      .catch(() => {});
+    if (docsRes.status === "fulfilled") {
+      setDocuments(docsRes.value.items);
+    } else {
+      setDocsError(
+        docsRes.reason instanceof Error ? docsRes.reason.message : "Could not load documents."
+      );
+    }
 
-    try {
-      const actionData = await api.listActions();
-      setActions(actionData.items);
+    if (actionsRes.status === "fulfilled") {
+      setActions(actionsRes.value.items);
       setNoteDrafts((prev) => {
         const next = { ...prev };
-        for (const item of actionData.items) {
+        for (const item of actionsRes.value.items) {
           if (!(item.id in next)) next[item.id] = item.note;
         }
         return next;
       });
-    } catch {
-      // Actions route arrives in Day 8; keep UI resilient.
+    } else {
+      setActionsError(
+        actionsRes.reason instanceof Error
+          ? actionsRes.reason.message
+          : "Could not load approvals."
+      );
     }
+
+    setDataLoading(false);
   }, []);
+
+  // Poll live Search now progress every 3s while a run is active.
+  useEffect(() => {
+    if (authState !== "authenticated" || searchStatus?.status !== "running") {
+      return;
+    }
+
+    let cancelled = false;
+    const interval = window.setInterval(async () => {
+      try {
+        const st = await api.searchNowStatus();
+        if (cancelled) return;
+        setSearchStatus(st);
+        setStatusError(null);
+        const addedNow = st.run?.added ?? 0;
+        if (addedNow !== lastKnownAdded || st.status !== "running") {
+          setLastKnownAdded(addedNow);
+          await refreshOpportunities();
+        }
+        if (st.status === "completed") {
+          flash(
+            "ok",
+            `Search complete: ${st.run?.added ?? 0} added from ${st.run?.found ?? 0} found.`
+          );
+        } else if (st.status === "interrupted") {
+          flash("err", "Search was interrupted before finishing. Next run will resume.");
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setStatusError(
+            err instanceof Error ? err.message : "Lost connection while polling search status."
+          );
+        }
+      }
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [authState, searchStatus?.status, lastKnownAdded, refreshOpportunities]);
 
   useEffect(() => {
     api
       .authStatus()
       .then((res) => {
+        setCurrentUser(res.user ?? null);
         setAuthState(res.authenticated ? "authenticated" : "unauthenticated");
       })
       .catch(() => setAuthState("unauthenticated"));
@@ -183,11 +309,41 @@ export default function App() {
     setLoginError(null);
     setSubmitting(true);
     try {
-      await api.login(password);
+      const res = await api.login(password, loginEmail.trim() || undefined);
+      setCurrentUser(res.user ?? null);
       setPassword("");
       setAuthState("authenticated");
     } catch (err) {
-      setLoginError(err instanceof Error ? err.message : "Incorrect password");
+      setLoginError(err instanceof Error ? err.message : "Invalid email or password");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleSignup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoginError(null);
+    if (signupPassword.length < 8) {
+      setLoginError("Password must be at least 8 characters.");
+      return;
+    }
+    if (signupPassword !== signupConfirm) {
+      setLoginError("Passwords do not match.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await api.signup({
+        name: signupName.trim(),
+        email: signupEmail.trim(),
+        password: signupPassword,
+      });
+      setCurrentUser(res.user);
+      setSignupPassword("");
+      setSignupConfirm("");
+      setAuthState("authenticated");
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "Could not create account");
     } finally {
       setSubmitting(false);
     }
@@ -195,6 +351,12 @@ export default function App() {
 
   async function handleLogout() {
     await api.logout();
+    setCurrentUser(null);
+    setOpportunities([]);
+    setActions([]);
+    setDocuments([]);
+    setProfile(null);
+    setAuthView("landing");
     setAuthState("unauthenticated");
   }
 
@@ -203,7 +365,6 @@ export default function App() {
       const updated = await api.patchOpportunity(opp.id, { status });
       setOpportunities((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       flash("ok", `Marked "${opp.title}" as ${status}.`);
-      // Refresh actions in case accepting queued a calendar approval proposal.
       api
         .listActions()
         .then((res) => setActions(res.items))
@@ -348,54 +509,242 @@ export default function App() {
 
   if (authState === "loading") {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
-        <p className="text-sm font-medium text-slate-500">Checking session…</p>
+      <main className="flex min-h-screen items-center justify-center bg-[#fffaf5] px-4">
+        <div className="flex items-center gap-3 text-sm font-medium text-stone-500">
+          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-orange-500" />
+          Checking session…
+        </div>
       </main>
     );
   }
 
   if (authState === "unauthenticated") {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-gradient-to-b from-blue-50 to-white px-4 py-10">
-        <section className="w-full max-w-sm rounded-2xl border border-blue-100 bg-white p-6 shadow-sm sm:p-8">
-          <div className="mb-6">
-            <p className="text-xs font-semibold uppercase tracking-widest text-blue-600">
-              OppTracker
-            </p>
-            <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">Sign in</h1>
-            <p className="mt-1 text-sm text-slate-500">
-              Enter your password to view your shortlist and approvals.
-            </p>
-          </div>
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div>
-              <label htmlFor="password" className="mb-1.5 block text-sm font-medium text-slate-700">
-                Password
-              </label>
-              <input
-                id="password"
-                type="password"
-                autoComplete="current-password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
-                placeholder="Enter app password"
-              />
-            </div>
-            {loginError && (
-              <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
-                {loginError}
+    if (authView === "landing") {
+      return (
+        <LandingPage
+          onLogin={() => {
+            setLoginError(null);
+            setAuthView("login");
+          }}
+          onSignup={() => {
+            setLoginError(null);
+            setAuthView("signup");
+          }}
+        />
+      );
+    }
+
+    if (authView === "signup") {
+      return (
+        <main className="flex min-h-screen items-center justify-center bg-gradient-to-br from-orange-100/70 via-[#fffaf5] to-white px-4 py-10">
+          <section className="w-full max-w-sm overflow-hidden rounded-2xl border border-orange-100 bg-white shadow-lg shadow-orange-950/[0.06]">
+            <div className="h-1.5 bg-gradient-to-r from-orange-400 via-orange-500 to-orange-600" />
+            <div className="p-6 sm:p-8">
+              <div className="mb-5 flex items-center gap-3">
+                <BrandMark />
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-widest text-orange-600">
+                    OppTracker
+                  </p>
+                  <h1 className="text-2xl font-bold tracking-tight text-stone-900">Sign up</h1>
+                </div>
+              </div>
+              <p className="mb-5 text-sm text-stone-500">
+                Create your personal account with an isolated shortlist, profile, and document vault.
               </p>
-            )}
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:opacity-60"
-            >
-              {submitting ? "Signing in…" : "Unlock OppTracker"}
-            </button>
-          </form>
+              <form onSubmit={handleSignup} className="space-y-3.5">
+                <div>
+                  <label htmlFor="signup-name" className="mb-1 block text-sm font-medium text-stone-700">
+                    Full name
+                  </label>
+                  <input
+                    id="signup-name"
+                    type="text"
+                    required
+                    value={signupName}
+                    onChange={(e) => setSignupName(e.target.value)}
+                    className={inputClass}
+                    placeholder="Your name"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="signup-email" className="mb-1 block text-sm font-medium text-stone-700">
+                    Email
+                  </label>
+                  <input
+                    id="signup-email"
+                    type="email"
+                    autoComplete="email"
+                    required
+                    value={signupEmail}
+                    onChange={(e) => setSignupEmail(e.target.value)}
+                    className={inputClass}
+                    placeholder="you@example.com"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="signup-password" className="mb-1 block text-sm font-medium text-stone-700">
+                    Password (min 8 characters)
+                  </label>
+                  <input
+                    id="signup-password"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={signupPassword}
+                    onChange={(e) => setSignupPassword(e.target.value)}
+                    className={inputClass}
+                    placeholder="Create a strong password"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="signup-confirm" className="mb-1 block text-sm font-medium text-stone-700">
+                    Confirm password
+                  </label>
+                  <input
+                    id="signup-confirm"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={signupConfirm}
+                    onChange={(e) => setSignupConfirm(e.target.value)}
+                    className={inputClass}
+                    placeholder="Repeat password"
+                  />
+                </div>
+                {loginError && (
+                  <p
+                    role="alert"
+                    className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+                  >
+                    {loginError}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full rounded-xl bg-gradient-to-r from-orange-500 to-orange-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-orange-200 transition hover:from-orange-600 hover:to-orange-700 disabled:opacity-60"
+                >
+                  {submitting ? "Creating account…" : "Create account"}
+                </button>
+              </form>
+              <div className="mt-5 flex items-center justify-between text-xs text-stone-500">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoginError(null);
+                    setAuthView("landing");
+                  }}
+                  className="hover:text-stone-800"
+                >
+                  ← Back
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoginError(null);
+                    setAuthView("login");
+                  }}
+                  className="font-semibold text-orange-700 hover:underline"
+                >
+                  Already have an account? Log in
+                </button>
+              </div>
+            </div>
+          </section>
+        </main>
+      );
+    }
+
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-gradient-to-br from-orange-100/70 via-[#fffaf5] to-white px-4 py-10">
+        <section className="w-full max-w-sm overflow-hidden rounded-2xl border border-orange-100 bg-white shadow-lg shadow-orange-950/[0.06]">
+          <div className="h-1.5 bg-gradient-to-r from-orange-400 via-orange-500 to-orange-600" />
+          <div className="p-6 sm:p-8">
+            <div className="mb-5 flex items-center gap-3">
+              <BrandMark />
+              <div>
+                <p className="text-xs font-bold uppercase tracking-widest text-orange-600">
+                  OppTracker
+                </p>
+                <h1 className="text-2xl font-bold tracking-tight text-stone-900">Log in</h1>
+              </div>
+            </div>
+            <p className="mb-5 text-sm leading-relaxed text-stone-500">
+              Sign in with your account email and password (or leave email blank for the owner
+              workspace password).
+            </p>
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label htmlFor="login-email" className="mb-1.5 block text-sm font-medium text-stone-700">
+                  Email <span className="text-xs font-normal text-stone-400">(optional for owner)</span>
+                </label>
+                <input
+                  id="login-email"
+                  type="email"
+                  autoComplete="email"
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                  className={inputClass}
+                  placeholder="you@example.com"
+                />
+              </div>
+              <div>
+                <label htmlFor="password" className="mb-1.5 block text-sm font-medium text-stone-700">
+                  Password
+                </label>
+                <input
+                  id="password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className={inputClass}
+                  placeholder="Enter password"
+                />
+              </div>
+              {loginError && (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+                >
+                  {loginError}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full rounded-xl bg-gradient-to-r from-orange-500 to-orange-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-orange-200 transition hover:from-orange-600 hover:to-orange-700 disabled:opacity-60"
+              >
+                {submitting ? "Signing in…" : "Log in"}
+              </button>
+            </form>
+            <div className="mt-5 flex items-center justify-between text-xs text-stone-500">
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginError(null);
+                  setAuthView("landing");
+                }}
+                className="hover:text-stone-800"
+              >
+                ← Back
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginError(null);
+                  setAuthView("signup");
+                }}
+                className="font-semibold text-orange-700 hover:underline"
+              >
+                New here? Sign up
+              </button>
+            </div>
+          </div>
         </section>
       </main>
     );
@@ -404,45 +753,45 @@ export default function App() {
   const renderOpportunityCard = (opp: Opportunity) => (
     <article
       key={opp.id}
-      className="flex flex-col gap-4 rounded-2xl border border-blue-100 bg-white p-4 shadow-xs sm:flex-row sm:items-start sm:justify-between"
+      className="flex flex-col gap-4 rounded-2xl border border-orange-100 bg-white p-4 shadow-sm shadow-orange-950/[0.03] transition hover:border-orange-200 hover:shadow-md hover:shadow-orange-950/[0.05] sm:flex-row sm:items-start sm:justify-between"
     >
       <div className="flex min-w-0 gap-4">
         <DaysBadge daysLeft={opp.days_left} />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium capitalize text-blue-700">
+            <span className="rounded-full bg-orange-50 px-2.5 py-0.5 text-xs font-semibold capitalize text-orange-700 ring-1 ring-inset ring-orange-200/70">
               {opp.type}
             </span>
             {opp.urgency === "urgent" && (
-              <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+              <span className="rounded-full bg-orange-100 px-2.5 py-0.5 text-xs font-semibold text-orange-800">
                 Urgent
               </span>
             )}
             {opp.status === "accepted" && (
-              <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-200/80">
                 Accepted
               </span>
             )}
             {opp.score !== null && (
-              <span className="text-xs font-medium text-slate-500">
+              <span className="text-xs font-medium text-stone-500">
                 Score {Math.round(opp.score)}/100
               </span>
             )}
           </div>
-          <h3 className="mt-1.5 text-base font-semibold text-slate-900">
+          <h3 className="mt-1.5 text-base font-semibold leading-snug text-stone-900">
             <a
               href={opp.url.startsWith("http") ? opp.url : undefined}
               target="_blank"
               rel="noreferrer"
-              className="hover:text-blue-700 hover:underline"
+              className="transition hover:text-orange-600 hover:underline"
             >
               {opp.title}
             </a>
           </h3>
-          <p className="mt-1 text-xs text-slate-500">
-            Deadline: {opp.deadline ?? "Not specified"}
+          <p className="mt-1 text-xs text-stone-500">
+            Deadline: <span className="font-medium text-stone-700">{opp.deadline ?? "Not specified"}</span>
             {opp.missing_docs.length > 0 && (
-              <span className="ml-2 text-amber-700">
+              <span className="ml-2 font-medium text-orange-700">
                 · Missing: {opp.missing_docs.join(", ")}
               </span>
             )}
@@ -454,19 +803,19 @@ export default function App() {
                 type="date"
                 value={deadlineDraft}
                 onChange={(e) => setDeadlineDraft(e.target.value)}
-                className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs text-stone-800 outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-100"
               />
               <button
                 type="button"
                 onClick={() => handleSaveDeadline(opp.id)}
-                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                className="rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-orange-700"
               >
                 Save date
               </button>
               <button
                 type="button"
                 onClick={() => setEditingDeadlineId(null)}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600"
+                className="rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-50"
               >
                 Cancel
               </button>
@@ -482,7 +831,7 @@ export default function App() {
             setEditingDeadlineId(opp.id);
             setDeadlineDraft(opp.deadline ?? "");
           }}
-          className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          className="rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 transition hover:border-orange-200 hover:bg-orange-50/60 hover:text-orange-700"
         >
           Fix deadline
         </button>
@@ -490,7 +839,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleStatusChange(opp, "accepted")}
-            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+            className="rounded-lg bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-700"
           >
             Accept
           </button>
@@ -499,7 +848,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleStatusChange(opp, "skipped")}
-            className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+            className="rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-600 transition hover:bg-stone-50"
           >
             Skip
           </button>
@@ -509,22 +858,34 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen bg-slate-50">
-      <header className="sticky top-0 z-10 border-b border-blue-100 bg-white">
+    <div className="min-h-screen bg-[#fffaf5]">
+      <header className="sticky top-0 z-10 border-b border-orange-100 border-t-4 border-t-orange-500 bg-white/95 backdrop-blur-sm">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div>
-            <p className="text-lg font-bold tracking-tight text-blue-700">OppTracker</p>
-            <p className="text-xs text-slate-500">
-              Last run: {formatLastRun(lastRunAt)}
-              {searchStatus && (
-                <span className="ml-2">
-                  · Searches today: {searchStatus.daily_searches_used}/
-                  {searchStatus.daily_searches_limit}
-                </span>
-              )}
-            </p>
+          <div className="flex items-center gap-3">
+            <BrandMark size="sm" />
+            <div>
+              <p className="text-lg font-bold leading-tight tracking-tight text-stone-900">
+                Opp<span className="text-orange-600">Tracker</span>
+              </p>
+              <p className="text-xs text-stone-500">
+                Last run: {formatLastRun(lastRunAt)}
+                {searchStatus && (
+                  <span className="ml-2">
+                    · Searches today:{" "}
+                    <span className="font-semibold text-orange-700">
+                      {searchStatus.daily_searches_used}/{searchStatus.daily_searches_limit}
+                    </span>
+                  </span>
+                )}
+              </p>
+            </div>
           </div>
           <div className="flex items-center gap-2">
+            {currentUser && (
+              <span className="hidden rounded-full border border-orange-100 bg-orange-50 px-2.5 py-1 text-xs font-medium text-orange-800 sm:inline">
+                {currentUser.name || currentUser.email}
+              </span>
+            )}
             <button
               type="button"
               onClick={handleSearchNow}
@@ -533,7 +894,7 @@ export default function App() {
                 searchStatus?.status === "running" ||
                 (searchStatus?.cooldown_seconds ?? 0) > 0
               }
-              className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-lg bg-gradient-to-r from-orange-500 to-orange-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs shadow-orange-200 transition hover:from-orange-600 hover:to-orange-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {searchStatus?.status === "running"
                 ? "Searching…"
@@ -546,13 +907,13 @@ export default function App() {
             <button
               type="button"
               onClick={handleLogout}
-              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 transition hover:border-orange-200 hover:bg-orange-50/60 hover:text-orange-700"
             >
               Sign out
             </button>
           </div>
         </div>
-        <nav className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-4 pb-2 sm:px-6">
+        <nav className="mx-auto flex max-w-5xl gap-1.5 overflow-x-auto px-4 pb-2.5 sm:px-6">
           {(
             [
               ["shortlist", "Shortlist"],
@@ -565,10 +926,10 @@ export default function App() {
               key={id}
               type="button"
               onClick={() => setTab(id)}
-              className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+              className={`whitespace-nowrap rounded-lg px-3.5 py-1.5 text-sm font-medium transition ${
                 tab === id
-                  ? "bg-blue-600 text-white"
-                  : "text-slate-600 hover:bg-blue-50 hover:text-blue-700"
+                  ? "bg-orange-600 text-white shadow-xs shadow-orange-200"
+                  : "text-stone-600 hover:bg-orange-50 hover:text-orange-700"
               }`}
             >
               {label}
@@ -591,78 +952,186 @@ export default function App() {
           </div>
         )}
 
+        {searchStatus?.status === "running" && (
+          <div
+            role="status"
+            className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-900"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-orange-500" />
+              <span className="font-semibold">Search in progress…</span>
+              <span className="text-orange-800">
+                {searchStatus.run?.searches_used ?? 0} queries ·{" "}
+                {searchStatus.run?.found ?? 0} found · {searchStatus.run?.added ?? 0} added
+              </span>
+            </div>
+            <span className="text-xs text-orange-700">
+              Existing listings stay visible below
+            </span>
+          </div>
+        )}
+
+        {statusError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900"
+          >
+            <span>Status check issue: {statusError}</span>
+            <button
+              type="button"
+              onClick={() =>
+                api
+                  .searchNowStatus()
+                  .then((st) => {
+                    setSearchStatus(st);
+                    setStatusError(null);
+                  })
+                  .catch((err) =>
+                    setStatusError(err instanceof Error ? err.message : "Status unavailable")
+                  )
+              }
+              className="font-semibold underline"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         {tab === "shortlist" && (
           <div className="space-y-8">
-            {grouped.needsReview.length > 0 && (
-              <section className="space-y-3">
-                <h2 className="text-sm font-bold uppercase tracking-wider text-amber-700">
-                  Needs review ({grouped.needsReview.length})
-                </h2>
-                <div className="space-y-3">{grouped.needsReview.map(renderOpportunityCard)}</div>
-              </section>
+            {dataError && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200 bg-red-50 px-5 py-4 text-sm text-red-800"
+              >
+                <div>
+                  <p className="font-semibold">Could not load shortlist</p>
+                  <p className="text-xs text-red-700">{dataError}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={loadAllData}
+                  className="rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
+                >
+                  Retry
+                </button>
+              </div>
             )}
 
-            <section className="space-y-3">
-              <h2 className="text-sm font-bold uppercase tracking-wider text-blue-700">
-                Shortlist ({grouped.active.length})
-              </h2>
-              {grouped.active.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-blue-200 bg-white p-8 text-center text-sm text-slate-500">
-                  No active opportunities yet. Use <strong>Add listing</strong> to paste a link or wait for the daily run.
-                </div>
-              ) : (
-                <div className="space-y-3">{grouped.active.map(renderOpportunityCard)}</div>
-              )}
-            </section>
-
-            {(grouped.skipped.length > 0 || grouped.closed.length > 0) && (
-              <section className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500">
-                    Skipped ({grouped.skipped.length})
-                    {showClosed ? ` · Closed (${grouped.closed.length})` : ""}
-                  </h2>
-                  {grouped.closed.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowClosed((prev) => !prev)}
-                      className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
-                    >
-                      {showClosed ? "Hide closed" : `Show closed (${grouped.closed.length})`}
-                    </button>
-                  )}
-                </div>
-                {(grouped.skipped.length > 0 || showClosed) && (
-                  <div className="space-y-3 opacity-80">
-                    {grouped.skipped.map(renderOpportunityCard)}
-                    {showClosed && grouped.closed.map(renderOpportunityCard)}
-                  </div>
+            {dataLoading && opportunities.length === 0 ? (
+              <div className="rounded-2xl border border-orange-100 bg-white p-8 text-center text-sm text-stone-500">
+                <span className="mr-2 inline-block h-2 w-2 animate-pulse rounded-full bg-orange-500" />
+                Loading shortlist…
+              </div>
+            ) : (
+              <>
+                {grouped.needsReview.length > 0 && (
+                  <section className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <span className="h-2 w-2 rounded-full bg-amber-500" />
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-amber-800">
+                        Needs review ({grouped.needsReview.length})
+                      </h2>
+                    </div>
+                    <div className="space-y-3">{grouped.needsReview.map(renderOpportunityCard)}</div>
+                  </section>
                 )}
-              </section>
+
+                <section className="space-y-3">
+                  <div className="flex items-center gap-2">
+                    <span className="h-2 w-2 rounded-full bg-orange-500" />
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-orange-700">
+                      Shortlist ({grouped.active.length})
+                    </h2>
+                  </div>
+                  {grouped.active.length === 0 ? (
+                    <div className="rounded-2xl border border-dashed border-orange-200 bg-white p-8 text-center text-sm text-stone-500">
+                      {dataError
+                        ? "Listings could not be displayed because loading failed."
+                        : searchStatus?.status === "running"
+                          ? "Searching for opportunities now… new matches will appear automatically."
+                          : (
+                              <>
+                                No active opportunities yet. Use{" "}
+                                <strong className="text-orange-700">Add listing</strong> to paste a
+                                link or click <strong className="text-orange-700">Search now</strong>.
+                              </>
+                            )}
+                    </div>
+                  ) : (
+                    <div className="space-y-3">{grouped.active.map(renderOpportunityCard)}</div>
+                  )}
+                </section>
+
+                {(grouped.skipped.length > 0 || grouped.closed.length > 0) && (
+                  <section className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-stone-500">
+                        Skipped ({grouped.skipped.length})
+                        {showClosed ? ` · Closed (${grouped.closed.length})` : ""}
+                      </h2>
+                      {grouped.closed.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowClosed((prev) => !prev)}
+                          className="rounded-lg border border-orange-200 bg-white px-3 py-1 text-xs font-medium text-orange-700 transition hover:bg-orange-50"
+                        >
+                          {showClosed ? "Hide closed" : `Show closed (${grouped.closed.length})`}
+                        </button>
+                      )}
+                    </div>
+                    {(grouped.skipped.length > 0 || showClosed) && (
+                      <div className="space-y-3 opacity-85">
+                        {grouped.skipped.map(renderOpportunityCard)}
+                        {showClosed && grouped.closed.map(renderOpportunityCard)}
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
             )}
           </div>
         )}
 
         {tab === "approvals" && (
           <section className="space-y-4">
-            <h2 className="text-sm font-bold uppercase tracking-wider text-blue-700">
-              Calendar Approvals
-            </h2>
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-orange-500" />
+              <h2 className="text-xs font-bold uppercase tracking-wider text-orange-700">
+                Calendar Approvals
+              </h2>
+            </div>
+            {actionsError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700"
+              >
+                {actionsError}
+              </div>
+            )}
             {actions.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-blue-200 bg-white p-8 text-center text-sm text-slate-500">
+              <div className="rounded-2xl border border-dashed border-orange-200 bg-white p-8 text-center text-sm text-stone-500">
                 No calendar proposals waiting yet. Accept an opportunity with a deadline to propose 4 reminder events.
               </div>
             ) : (
               actions.map((action) => (
                 <article
                   key={action.id}
-                  className="space-y-3 rounded-2xl border border-blue-100 bg-white p-5 shadow-xs"
+                  className="space-y-4 rounded-2xl border border-orange-100 bg-white p-5 shadow-sm shadow-orange-950/[0.03]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-base font-semibold text-slate-900">
+                    <h3 className="text-base font-semibold text-stone-900">
                       {action.opportunity_title || "Opportunity"}
                     </h3>
-                    <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-semibold capitalize text-blue-700">
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ${
+                        action.state === "approved" || action.state === "edited"
+                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/80"
+                          : action.state === "rejected"
+                            ? "bg-stone-100 text-stone-600"
+                            : "bg-orange-50 text-orange-700 ring-1 ring-inset ring-orange-200/80"
+                      }`}
+                    >
                       {action.state}
                     </span>
                   </div>
@@ -670,15 +1139,15 @@ export default function App() {
                     {action.proposed_events.map((ev, idx) => (
                       <li
                         key={`${action.id}-${idx}`}
-                        className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+                        className="rounded-xl border border-orange-100 bg-orange-50/40 px-3 py-2.5 text-xs text-stone-700"
                       >
-                        <p className="font-semibold text-slate-900">{ev.summary}</p>
-                        <p className="text-slate-500">{ev.date} (all-day)</p>
+                        <p className="font-semibold text-stone-900">{ev.summary}</p>
+                        <p className="mt-0.5 text-stone-500">{ev.date} (all-day)</p>
                       </li>
                     ))}
                   </ul>
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-600">
+                    <label className="mb-1 block text-xs font-medium text-stone-600">
                       Preparation note
                     </label>
                     <textarea
@@ -688,7 +1157,7 @@ export default function App() {
                         setNoteDrafts((prev) => ({ ...prev, [action.id]: e.target.value }))
                       }
                       disabled={action.state !== "pending"}
-                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-800 disabled:bg-slate-50"
+                      className="w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm text-stone-800 outline-none transition focus:border-orange-500 focus:ring-2 focus:ring-orange-100 disabled:bg-stone-50"
                     />
                   </div>
                   {action.state === "pending" && (
@@ -696,28 +1165,28 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handleDecision(action, "approve")}
-                        className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                        className="rounded-lg bg-orange-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-orange-700"
                       >
                         Approve & add 4 events
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDecision(action, "edit")}
-                        className="rounded-lg border border-blue-200 px-4 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+                        className="rounded-lg border border-orange-200 bg-orange-50/50 px-4 py-2 text-xs font-semibold text-orange-700 transition hover:bg-orange-100/70"
                       >
                         Save note & approve
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDecision(action, "reject")}
-                        className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                        className="rounded-lg border border-stone-200 bg-white px-4 py-2 text-xs font-medium text-stone-600 transition hover:bg-stone-50"
                       >
                         Reject
                       </button>
                     </div>
                   )}
                   {action.calendar_event_ids.length > 0 && (
-                    <p className="text-xs text-emerald-700">
+                    <p className="text-xs font-medium text-emerald-700">
                       Synced {action.calendar_event_ids.length} calendar event(s).
                     </p>
                   )}
@@ -728,14 +1197,16 @@ export default function App() {
         )}
 
         {tab === "add" && (
-          <section className="mx-auto max-w-2xl rounded-2xl border border-blue-100 bg-white p-6 shadow-xs">
-            <h2 className="text-lg font-semibold text-slate-900">Add a listing</h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Paste a public link or copy the listing text. OppTracker extracts details and scores it against your profile.
-            </p>
-            <form onSubmit={handleAddListing} className="mt-5 space-y-4">
+          <section className="mx-auto max-w-2xl overflow-hidden rounded-2xl border border-orange-100 bg-white shadow-sm shadow-orange-950/[0.03]">
+            <div className="border-b border-orange-100 bg-orange-50/40 px-6 py-4">
+              <h2 className="text-lg font-semibold text-stone-900">Add a listing</h2>
+              <p className="mt-0.5 text-sm text-stone-500">
+                Paste a public link or copy the listing text. OppTracker extracts details and scores it against your profile.
+              </p>
+            </div>
+            <form onSubmit={handleAddListing} className="space-y-4 p-6">
               <div>
-                <label htmlFor="listing-url" className="mb-1 block text-sm font-medium text-slate-700">
+                <label htmlFor="listing-url" className="mb-1.5 block text-sm font-medium text-stone-700">
                   Listing URL
                 </label>
                 <input
@@ -744,11 +1215,11 @@ export default function App() {
                   value={listingUrl}
                   onChange={(e) => setListingUrl(e.target.value)}
                   placeholder="https://example.org/fellowship"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
+                  className={inputClass}
                 />
               </div>
               <div>
-                <label htmlFor="listing-text" className="mb-1 block text-sm font-medium text-slate-700">
+                <label htmlFor="listing-text" className="mb-1.5 block text-sm font-medium text-stone-700">
                   Or paste listing text
                 </label>
                 <textarea
@@ -757,13 +1228,13 @@ export default function App() {
                   value={listingText}
                   onChange={(e) => setListingText(e.target.value)}
                   placeholder="Paste eligibility, deadline, and required documents…"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
+                  className={inputClass}
                 />
               </div>
               <button
                 type="submit"
                 disabled={adding}
-                className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                className="rounded-xl bg-gradient-to-r from-orange-500 to-orange-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-orange-200 transition hover:from-orange-600 hover:to-orange-700 disabled:opacity-60"
               >
                 {adding ? "Extracting…" : "Extract & score listing"}
               </button>
@@ -772,216 +1243,226 @@ export default function App() {
         )}
 
         {tab === "profile" && (
-          <section className="mx-auto max-w-2xl rounded-2xl border border-blue-100 bg-white p-6 shadow-xs">
-            <h2 className="text-lg font-semibold text-slate-900">Student Profile</h2>
-            <p className="mt-1 text-sm text-slate-500">
-              Used for eligibility checks, scoring, and document readiness. Never send name or contact details here.
-            </p>
-            <form onSubmit={handleSaveProfile} className="mt-5 grid gap-4 sm:grid-cols-2">
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-sm font-medium text-slate-700">Degree</label>
-                <input
-                  value={degree}
-                  onChange={(e) => setDegree(e.target.value)}
-                  placeholder="BS Computer Science"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-sm font-medium text-slate-700">Semester</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={16}
-                  value={semester}
-                  onChange={(e) => setSemester(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-sm font-medium text-slate-700">CGPA</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min={0}
-                  max={4}
-                  value={cgpa}
-                  onChange={(e) => setCgpa(e.target.value)}
-                  placeholder="3.60"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-sm font-medium text-slate-700">Nationality</label>
-                <input
-                  value={nationality}
-                  onChange={(e) => setNationality(e.target.value)}
-                  placeholder="Pakistan"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-sm font-medium text-slate-700">
-                  Skills (comma-separated)
-                </label>
-                <input
-                  value={skillsText}
-                  onChange={(e) => setSkillsText(e.target.value)}
-                  placeholder="Python, React, FastAPI, Machine Learning"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-sm font-medium text-slate-700">
-                  Interests (comma-separated)
-                </label>
-                <input
-                  value={interestsText}
-                  onChange={(e) => setInterestsText(e.target.value)}
-                  placeholder="AI Systems, Research, Distributed Systems"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-sm font-medium text-slate-700">
-                  Target countries (comma-separated)
-                </label>
-                <input
-                  value={countriesText}
-                  onChange={(e) => setCountriesText(e.target.value)}
-                  placeholder="Germany, UK, Switzerland, Remote"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="mb-1 block text-sm font-medium text-slate-700">
-                  Documents ready (legacy checklist, comma-separated)
-                </label>
-                <input
-                  value={docsText}
-                  onChange={(e) => setDocsText(e.target.value)}
-                  placeholder="CV, Transcript, Passport"
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2 rounded-xl border border-blue-100 bg-blue-50/50 p-4 space-y-3">
-                <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={emailRemindersEnabled}
-                    onChange={(e) => setEmailRemindersEnabled(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
-                  />
-                  Email me deadline reminders (7, 3, and 1 days before for accepted & approved items)
-                </label>
-                <input
-                  type="email"
-                  value={reminderEmail}
-                  onChange={(e) => setReminderEmail(e.target.value)}
-                  placeholder="Your email (must match ALERT_EMAIL)"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2 flex items-center gap-3">
-                <button
-                  type="submit"
-                  disabled={savingProfile}
-                  className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
-                >
-                  {savingProfile ? "Saving…" : "Save profile"}
-                </button>
-                {profile?.updated_at && (
-                  <span className="text-xs text-slate-500">
-                    Updated {formatLastRun(profile.updated_at)}
-                  </span>
-                )}
-              </div>
-            </form>
-
-            <div className="mt-8 border-t border-slate-100 pt-6">
-              <h3 className="text-base font-semibold text-slate-900">Uploaded Documents (PDF only, max 2 MB)</h3>
-              <p className="mt-1 text-xs text-slate-500">
-                Stored in Neon Postgres. Document contents are never sent to Groq.
+          <section className="mx-auto max-w-2xl overflow-hidden rounded-2xl border border-orange-100 bg-white shadow-sm shadow-orange-950/[0.03]">
+            <div className="border-b border-orange-100 bg-orange-50/40 px-6 py-4">
+              <h2 className="text-lg font-semibold text-stone-900">Student Profile</h2>
+              <p className="mt-0.5 text-sm text-stone-500">
+                Used for eligibility checks, scoring, and document readiness. Never send name or contact details here.
               </p>
-              <form onSubmit={handleUploadDocument} className="mt-4 grid gap-3 sm:grid-cols-4">
-                <select
-                  value={docType}
-                  onChange={(e) => setDocType(e.target.value)}
-                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                >
-                  <option value="cv">CV</option>
-                  <option value="transcript">Transcript</option>
-                  <option value="sop">SOP</option>
-                  <option value="reference letter">Reference Letter</option>
-                  <option value="passport">Passport</option>
-                  <option value="ielts">IELTS</option>
-                  <option value="other">Other</option>
-                </select>
-                <input
-                  type="date"
-                  value={docIssuedDate}
-                  onChange={(e) => setDocIssuedDate(e.target.value)}
-                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                  aria-label="Issue date"
-                />
-                <input
-                  type="file"
-                  accept="application/pdf,.pdf"
-                  onChange={(e) => setDocFile(e.target.files?.[0] ?? null)}
-                  className="text-xs text-slate-600 file:mr-2 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-blue-700"
-                />
-                <button
-                  type="submit"
-                  disabled={uploadingDoc}
-                  className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
-                >
-                  {uploadingDoc ? "Uploading…" : "Upload PDF"}
-                </button>
+            </div>
+            <div className="p-6">
+              <form onSubmit={handleSaveProfile} className="grid gap-4 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="mb-1.5 block text-sm font-medium text-stone-700">Degree</label>
+                  <input
+                    value={degree}
+                    onChange={(e) => setDegree(e.target.value)}
+                    placeholder="BS Computer Science"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-sm font-medium text-stone-700">Semester</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={semester}
+                    onChange={(e) => setSemester(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-sm font-medium text-stone-700">CGPA</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0}
+                    max={4}
+                    value={cgpa}
+                    onChange={(e) => setCgpa(e.target.value)}
+                    placeholder="3.60"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1.5 block text-sm font-medium text-stone-700">Nationality</label>
+                  <input
+                    value={nationality}
+                    onChange={(e) => setNationality(e.target.value)}
+                    placeholder="Pakistan"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1.5 block text-sm font-medium text-stone-700">
+                    Skills (comma-separated)
+                  </label>
+                  <input
+                    value={skillsText}
+                    onChange={(e) => setSkillsText(e.target.value)}
+                    placeholder="Python, React, FastAPI, Machine Learning"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1.5 block text-sm font-medium text-stone-700">
+                    Interests (comma-separated)
+                  </label>
+                  <input
+                    value={interestsText}
+                    onChange={(e) => setInterestsText(e.target.value)}
+                    placeholder="AI Systems, Research, Distributed Systems"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1.5 block text-sm font-medium text-stone-700">
+                    Target countries (comma-separated)
+                  </label>
+                  <input
+                    value={countriesText}
+                    onChange={(e) => setCountriesText(e.target.value)}
+                    placeholder="Germany, UK, Switzerland, Remote"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1.5 block text-sm font-medium text-stone-700">
+                    Documents ready (legacy checklist, comma-separated)
+                  </label>
+                  <input
+                    value={docsText}
+                    onChange={(e) => setDocsText(e.target.value)}
+                    placeholder="CV, Transcript, Passport"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2 space-y-3 rounded-xl border border-orange-200/80 bg-orange-50/50 p-4">
+                  <label className="flex items-center gap-2.5 text-sm font-medium text-stone-800">
+                    <input
+                      type="checkbox"
+                      checked={emailRemindersEnabled}
+                      onChange={(e) => setEmailRemindersEnabled(e.target.checked)}
+                      className="h-4 w-4 rounded border-stone-300 accent-orange-600"
+                    />
+                    Email me deadline reminders (7, 3, and 1 days before for accepted & approved items)
+                  </label>
+                  <input
+                    type="email"
+                    value={reminderEmail}
+                    onChange={(e) => setReminderEmail(e.target.value)}
+                    placeholder="Your email (must match ALERT_EMAIL)"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2 flex items-center gap-3 pt-1">
+                  <button
+                    type="submit"
+                    disabled={savingProfile}
+                    className="rounded-xl bg-gradient-to-r from-orange-500 to-orange-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-orange-200 transition hover:from-orange-600 hover:to-orange-700 disabled:opacity-60"
+                  >
+                    {savingProfile ? "Saving…" : "Save profile"}
+                  </button>
+                  {profile?.updated_at && (
+                    <span className="text-xs text-stone-500">
+                      Updated {formatLastRun(profile.updated_at)}
+                    </span>
+                  )}
+                </div>
               </form>
 
-              <ul className="mt-4 space-y-2">
-                {documents.length === 0 ? (
-                  <li className="text-xs text-slate-500">No documents uploaded yet.</li>
-                ) : (
-                  documents.map((doc) => (
-                    <li
-                      key={doc.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs"
-                    >
-                      <div>
-                        <span className="font-semibold capitalize text-slate-900">{doc.doc_type}</span>
-                        <span className="ml-2 text-slate-500">{doc.filename}</span>
-                        <span className="ml-2 text-slate-400">
-                          ({Math.round(doc.size_bytes / 1024)} KB)
-                        </span>
-                        {doc.issued_date && (
-                          <span className="ml-2 text-slate-500">Issued {doc.issued_date}</span>
-                        )}
-                        {!doc.is_readable && (
-                          <span className="ml-2 rounded bg-red-50 px-1.5 py-0.5 font-medium text-red-700">
-                            {doc.read_error || "Unreadable"}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex gap-2">
-                        <a
-                          href={`/api/documents/${doc.id}/download`}
-                          className="font-medium text-blue-700 hover:underline"
-                        >
-                          Download
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteDocument(doc.id)}
-                          className="font-medium text-red-600 hover:underline"
-                        >
-                          Delete
-                        </button>
-                      </div>
+              <div className="mt-8 border-t border-orange-100 pt-6">
+                <h3 className="text-base font-semibold text-stone-900">
+                  Uploaded Documents (PDF only, max 2 MB)
+                </h3>
+                <p className="mt-1 text-xs text-stone-500">
+                  Stored in Neon Postgres. Document contents are never sent to Groq.
+                </p>
+                <form onSubmit={handleUploadDocument} className="mt-4 grid gap-3 sm:grid-cols-4">
+                  <select
+                    value={docType}
+                    onChange={(e) => setDocType(e.target.value)}
+                    className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-100"
+                  >
+                    <option value="cv">CV</option>
+                    <option value="transcript">Transcript</option>
+                    <option value="sop">SOP</option>
+                    <option value="reference letter">Reference Letter</option>
+                    <option value="passport">Passport</option>
+                    <option value="ielts">IELTS</option>
+                    <option value="other">Other</option>
+                  </select>
+                  <input
+                    type="date"
+                    value={docIssuedDate}
+                    onChange={(e) => setDocIssuedDate(e.target.value)}
+                    className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-100"
+                    aria-label="Issue date"
+                  />
+                  <input
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    onChange={(e) => setDocFile(e.target.files?.[0] ?? null)}
+                    className="text-xs text-stone-600 file:mr-2 file:rounded-lg file:border-0 file:bg-orange-50 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-orange-700 hover:file:bg-orange-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={uploadingDoc}
+                    className="rounded-xl bg-orange-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-orange-700 disabled:opacity-60"
+                  >
+                    {uploadingDoc ? "Uploading…" : "Upload PDF"}
+                  </button>
+                </form>
+
+                <ul className="mt-4 space-y-2">
+                  {docsError ? (
+                    <li role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                      {docsError}
                     </li>
-                  ))
-                )}
-              </ul>
+                  ) : documents.length === 0 ? (
+                    <li className="text-xs text-stone-500">No documents uploaded yet.</li>
+                  ) : (
+                    documents.map((doc) => (
+                      <li
+                        key={doc.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-orange-100 bg-orange-50/30 px-3.5 py-2.5 text-xs"
+                      >
+                        <div>
+                          <span className="font-semibold capitalize text-stone-900">{doc.doc_type}</span>
+                          <span className="ml-2 text-stone-600">{doc.filename}</span>
+                          <span className="ml-2 text-stone-400">
+                            ({Math.round(doc.size_bytes / 1024)} KB)
+                          </span>
+                          {doc.issued_date && (
+                            <span className="ml-2 text-stone-500">Issued {doc.issued_date}</span>
+                          )}
+                          {!doc.is_readable && (
+                            <span className="ml-2 rounded bg-red-50 px-1.5 py-0.5 font-medium text-red-700">
+                              {doc.read_error || "Unreadable"}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex gap-3">
+                          <a
+                            href={`/api/documents/${doc.id}/download`}
+                            className="font-semibold text-orange-700 hover:underline"
+                          >
+                            Download
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteDocument(doc.id)}
+                            className="font-medium text-red-600 hover:underline"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </li>
+                    ))
+                  )}
+                </ul>
+              </div>
             </div>
           </section>
         )}
