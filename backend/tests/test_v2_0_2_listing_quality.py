@@ -282,3 +282,33 @@ def test_work_rights_mismatch_marks_qarera_ineligible_and_unclear_stays_needs_re
     assert unclear.needs_review is True
 
 
+def test_rejects_scholarshipways_roundup_and_restricted_group_scholarships():
+    from app.services.pipeline import check_eligibility
+
+    assert is_excluded_source_url("https://scholarshipways.com/undergraduate-scholarships") is True
+    assert (
+        is_excluded_source_url(
+            "https://www.scholarshipsads.com/search/scholarships-for-ghanaian-students-degree-undergraduate"
+        )
+        is True
+    )
+
+    profile = {
+        "degree": "BS Computer Science",
+        "semester": 5,
+        "cgpa": 3.6,
+        "nationality": "Pakistan",
+        "skills": ["Python"],
+        "interests": ["AI"],
+        "target_countries": ["United States", "Germany"],
+        "documents_ready": ["CV"],
+    }
+    res = check_eligibility(
+        eligibility_rules={"degrees": ["Bachelor's"], "nationalities": [], "country": "United States"},
+        profile=profile,
+        title="Dr. Juan Andrade Jr. Scholarship for Young Hispanic Leaders",
+    )
+    assert res.eligible is False
+    assert any("hispanic" in r.lower() for r in res.reasons)
+
+

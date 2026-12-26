@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     alert_email: str = ""
 
     # v2: Gmail IMAP reading (dedicated forwarded-only inbox)
+    # Disabled by default; MUST be explicitly turned on with IMAP_ENABLED=true.
+    imap_enabled: bool = False
     imap_host: str = "imap.gmail.com"
     imap_port: int = 993
     imap_email: str = ""

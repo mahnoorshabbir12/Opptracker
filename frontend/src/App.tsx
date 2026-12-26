@@ -997,6 +997,22 @@ export default function App() {
           </div>
         )}
 
+        {searchStatus?.run && searchStatus.run.errors.length > 0 && (
+          <details className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950">
+            <summary className="cursor-pointer font-semibold">
+              Latest run had {searchStatus.run.errors.length} failed search/listing{" "}
+              {searchStatus.run.errors.length === 1 ? "error" : "errors"} (click to inspect)
+            </summary>
+            <ul className="mt-2 list-disc space-y-1 pl-5 text-amber-900">
+              {searchStatus.run.errors.map((errMsg, idx) => (
+                <li key={idx} className="break-all">
+                  {errMsg}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+
         {tab === "shortlist" && (
           <div className="space-y-8">
             {dataError && (

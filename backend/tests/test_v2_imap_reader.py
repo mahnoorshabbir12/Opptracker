@@ -98,6 +98,7 @@ def test_imap_reader_enforces_allowlist_ssrf_and_deduplicates_message_id(db_sess
         extract_fn=fake_extract,
         url_validator=fake_validator,
         allowed_senders={"me@gmail.com"},
+        enabled=True,
     )
     assert res1["added"] == 1
     assert res1["skipped"] == 1
@@ -114,6 +115,7 @@ def test_imap_reader_enforces_allowlist_ssrf_and_deduplicates_message_id(db_sess
         extract_fn=fake_extract,
         url_validator=fake_validator,
         allowed_senders={"me@gmail.com"},
+        enabled=True,
     )
     assert res2["added"] == 0
     assert res2["skipped"] == 1
@@ -124,8 +126,8 @@ def test_imap_reader_does_not_record_message_id_on_extraction_failure(db_session
     profile = {"degree": "BS CS", "semester": 5, "cgpa": 3.5, "nationality": "Pakistan", "skills": [], "interests": [], "target_countries": [], "documents_ready": []}
     raw = _build_email(
         sender="me@gmail.com",
-        subject="Retry Me",
-        body="https://example.org/retry-opp",
+        subject="Retry Me Scholarship",
+        body="Scholarship opportunity: https://example.org/retry-opp",
         message_id="<msg-retry@test>",
     )
 
@@ -139,10 +141,37 @@ def test_imap_reader_does_not_record_message_id_on_extraction_failure(db_session
         extract_fn=boom,
         url_validator=lambda u: u,
         allowed_senders={"me@gmail.com"},
+        enabled=True,
     )
     assert res["added"] == 0
     assert len(res["errors"]) == 1
     assert db_session.query(ProcessedEmail).count() == 0  # NOT recorded on failure!
+
+
+def test_imap_disabled_by_default_and_skips_non_opportunity_emails(db_session):
+    from app.services.imap_reader import is_likely_opportunity_email
+
+    assert is_likely_opportunity_email("Password Reset Request", "Click link to reset password") is False
+    assert is_likely_opportunity_email("Login Alert - Attendly", "New sign-in detected") is False
+    assert (
+        is_likely_opportunity_email(
+            "Forwarded: CERN openlab 2027",
+            "Applications open for the Summer Student Programme. Apply by 2027-01-21.",
+        )
+        is True
+    )
+
+    called = []
+    res = process_forwarded_emails(
+        db_session,
+        {},
+        fetch_fn=lambda: called.append(True) or [],
+        allowed_senders={"me@gmail.com"},
+        enabled=False,
+    )
+    assert called == []
+    assert res["checked"] == 0
+    assert res["added"] == 0
 
 
 def test_fetch_raw_messages_imap_searches_by_sender_and_uses_body_peek(monkeypatch):

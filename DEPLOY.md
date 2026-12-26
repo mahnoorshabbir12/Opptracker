@@ -66,7 +66,7 @@ alembic -c backend/alembic.ini upgrade head
 - [ ] **Dedicated Forwarded-Only Gmail Inbox (IMAP + App Password):**
   1. Create a **separate** Gmail address exclusively for forwarded opportunity emails (never your personal inbox).
   2. Enable 2-Step Verification on that dedicated account and generate a 16-character **App Password**.
-  3. Set `IMAP_EMAIL`, `IMAP_APP_PASSWORD`, and `IMAP_ALLOWED_SENDERS` (comma-separated list of your own addresses allowed to forward mail).
+  3. Set `IMAP_ENABLED=true`, `IMAP_EMAIL`, `IMAP_APP_PASSWORD`, and `IMAP_ALLOWED_SENDERS` (comma-separated list of your own addresses allowed to forward mail). Keep `IMAP_ENABLED=false` until the dedicated inbox is ready.
 - [ ] Run v2 migrations on Neon: `alembic -c backend/alembic.ini upgrade head` (`0002` through `0005`).
 
 ## 7. Final Verification

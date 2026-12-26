@@ -123,10 +123,51 @@ def _check_work_rights_note(notes: str, student_nationality: str) -> tuple[bool 
     return None, None
 
 
+# Explicit nationality / demographic group restrictions that can appear in titles or notes.
+_RESTRICTED_TITLE_GROUPS: tuple[tuple[str, set[str]], ...] = (
+    ("hispanic", {"hispanic", "latino", "latina", "latinx"}),
+    ("latino", {"hispanic", "latino", "latina", "latinx"}),
+    ("ghanaian", {"ghana", "ghanaian"}),
+    ("nigerian", {"nigeria", "nigerian"}),
+    ("indian citizen", {"india", "indian"}),
+    ("us citizen", {"us", "usa", "united states", "american"}),
+    ("u.s. citizen", {"us", "usa", "united states", "american"}),
+    ("uk citizen", {"uk", "united kingdom", "british"}),
+    ("british citizen", {"uk", "united kingdom", "british"}),
+    ("canadian citizen", {"canada", "canadian"}),
+    ("australian citizen", {"australia", "australian"}),
+    ("eu citizen", {"eu", "european union", "european"}),
+)
+
+
+def _check_restricted_group_in_text(
+    title: str,
+    notes: str,
+    student_nationality: str,
+) -> tuple[bool | None, str | None]:
+    """Reject scholarships explicitly restricted to a nationality/group that doesn't match profile."""
+    combined = f"{title or ''} {notes or ''}".lower()
+    if not combined.strip():
+        return None, None
+    nat = _norm(student_nationality)
+    if not nat:
+        return None, None
+
+    for phrase, allowed_tokens in _RESTRICTED_TITLE_GROUPS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", combined):
+            if nat not in allowed_tokens:
+                return (
+                    False,
+                    f"Restricted to '{phrase}' applicants (profile nationality: {student_nationality}).",
+                )
+    return None, None
+
+
 def check_eligibility(
     eligibility_rules: dict[str, Any],
     profile: dict[str, Any],
     vague_llm_checker=None,
+    title: str = "",
 ) -> EligibilityResult:
     """Check degree, CGPA, nationality, and country in code.
 
@@ -187,9 +228,15 @@ def check_eligibility(
                 f"Country '{eligibility_rules.get('country')}' is outside target countries."
             )
 
-    # 5. Explicit work-rights / citizenship check + optional vague wording check
+    # 4b. Explicit group/nationality restriction in title or notes (e.g. Hispanic, Ghanaian, US citizen)
     notes = str(eligibility_rules.get("notes") or "").strip()
-    if notes:
+    grp_ok, grp_reason = _check_restricted_group_in_text(title, notes, student_nationality)
+    if grp_ok is False:
+        eligible = False
+        reasons.append(grp_reason or "Restricted group/nationality mismatch.")
+
+    # 5. Explicit work-rights / citizenship check + optional vague wording check
+    if notes and eligible:
         wr_ok, wr_reason = _check_work_rights_note(notes, student_nationality)
         if wr_ok is False:
             eligible = False
@@ -299,6 +346,7 @@ def evaluate_opportunity(
     fit_nudge: float = 0.0,
     today: date | None = None,
     vague_llm_checker=None,
+    title: str = "",
 ) -> dict[str, Any]:
     """Run Eligibility → Readiness → Scoring → Decision deterministically."""
     days_left = compute_days_left(deadline, today=today)
@@ -306,6 +354,7 @@ def evaluate_opportunity(
         eligibility_rules=eligibility_rules,
         profile=profile,
         vague_llm_checker=vague_llm_checker,
+        title=title,
     )
     missing_docs = check_readiness(required_docs, list(profile.get("documents_ready") or []))
     fit = compute_fit(

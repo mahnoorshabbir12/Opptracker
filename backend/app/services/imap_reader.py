@@ -38,6 +38,29 @@ logger = logging.getLogger(__name__)
 MAX_EMAILS_PER_RUN = 10
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
 
+_NON_OPPORTUNITY_SUBJECT_RE = re.compile(
+    r"\b(password\s+reset|reset\s+your\s+password|login\s+alert|sign[- ]?in\s+alert|"
+    r"new\s+login|verification\s+code|one[- ]?time\s+password|otp|2fa|security\s+alert|"
+    r"receipt|invoice|order\s+confirmation|billing|subscription\s+renewed|"
+    r"bank\s+statement|payment\s+received|delivery\s+update)\b",
+    re.IGNORECASE,
+)
+
+_OPPORTUNITY_KEYWORD_RE = re.compile(
+    r"\b(scholarship|internship|fellowship|research\s+program(?:me)?|exchange\s+program(?:me)?|"
+    r"summer\s+student|summer\s+school|funded|stipend|grant|apply\s+by|application\s+deadline)\b",
+    re.IGNORECASE,
+)
+
+
+def is_likely_opportunity_email(subject: str, body: str) -> bool:
+    """Reject obvious non-opportunity emails (auth alerts, resets, receipts) before LLM calls."""
+    subj = (subject or "").strip()
+    if _NON_OPPORTUNITY_SUBJECT_RE.search(subj):
+        return False
+    combined = f"{subj}\n{body or ''}"
+    return bool(_OPPORTUNITY_KEYWORD_RE.search(combined))
+
 
 def _decode_mime_header(value: str | None) -> str:
     if not value:
@@ -170,12 +193,16 @@ def process_forwarded_emails(
     extract_fn=None,
     url_validator=None,
     allowed_senders: set[str] | None = None,
+    enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Process new allowlisted forwarded emails into opportunities."""
     settings = get_settings()
+    is_enabled = enabled if enabled is not None else settings.imap_enabled
     allowlist = allowed_senders if allowed_senders is not None else settings.allowed_imap_senders
     summary: dict[str, Any] = {"checked": 0, "added": 0, "skipped": 0, "errors": []}
 
+    if not is_enabled:
+        return summary
     if not allowlist:
         return summary
 
@@ -211,6 +238,10 @@ def process_forwarded_emails(
 
         body = extract_safe_email_body(msg)
         if not body:
+            summary["skipped"] += 1
+            continue
+
+        if not is_likely_opportunity_email(subject, body):
             summary["skipped"] += 1
             continue
 

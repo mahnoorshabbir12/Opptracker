@@ -32,6 +32,8 @@ MANUAL_COOLDOWN = timedelta(hours=1)
 _BLOG_AGGREGATOR_HOSTS = (
     "scholarshipclaude.com",
     "scholarshipunion.com",
+    "scholarshipways.com",
+    "scholarshipsads.com",
     "opportunitiescorners.com",
     "opportunitydesk.org",
     "afterschoolafrica.com",
@@ -256,7 +258,8 @@ EXCLUDED_SOCIAL_AND_VIDEO_HOSTS: tuple[str, ...] = (
 # URL path patterns that indicate feeds/roundups/search hubs rather than a single opportunity page.
 _NON_SINGLE_PATH_RE = re.compile(
     r"(/feed/?$|/feed\.xml$|/rss/?$|/rss\.xml$|\.xml$|/tag/|/category/|/posts?/|/reel/|/watch\b|/questions?/|"
-    r"/search/?$|/browse/?$|/explore/?$|/internships/research/[a-z-]+/?$|"
+    r"/search(/|$)|/browse(/|$)|/explore(/|$)|/internships/research/[a-z-]+/?$|"
+    r"/undergraduate-scholarships/?$|/graduate-scholarships/?$|/scholarships-for-[a-z0-9-]+|"
     r"/(jobs|internships|scholarships|fellowships|opportunities)/?$)",
     re.IGNORECASE,
 )
@@ -534,6 +537,7 @@ def execute_daily_run(
                     required_docs=extracted.required_docs,
                     opportunity_terms=extracted.skills_interests or [extracted.title, extracted.type],
                     profile=profile_dict,
+                    title=extracted.title,
                 )
 
                 opp = Opportunity(
@@ -555,16 +559,17 @@ def execute_daily_run(
                 run.added = added
                 db.commit()
 
-        # v2 Feature 4: Read new allowlisted forwarded emails from dedicated IMAP inbox
-        try:
-            from app.services.imap_reader import process_forwarded_emails
+        # v2 Feature 4: Read new allowlisted forwarded emails ONLY when explicitly enabled
+        if get_settings().imap_enabled:
+            try:
+                from app.services.imap_reader import process_forwarded_emails
 
-            email_res = process_forwarded_emails(db, profile_dict)
-            added += email_res["added"]
-            found += email_res["added"]
-            errors.extend(email_res["errors"])
-        except Exception as exc:
-            errors.append(f"IMAP reader error: {exc}")
+                email_res = process_forwarded_emails(db, profile_dict)
+                added += email_res["added"]
+                found += email_res["added"]
+                errors.extend(email_res["errors"])
+            except Exception as exc:
+                errors.append(f"IMAP reader error: {exc}")
 
         deduplicate_opportunities(db)
         _refresh_existing_opportunities(db, profile_dict)
