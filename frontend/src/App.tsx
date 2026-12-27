@@ -14,6 +14,8 @@ import LandingPage from "./LandingPage";
 type AuthState = "loading" | "unauthenticated" | "authenticated";
 type AuthView = "landing" | "login";
 type Tab = "shortlist" | "approvals" | "add" | "profile" | "accounts";
+type ShortlistFilter = "all" | "due-soon" | "missing-docs" | "accepted";
+type ShortlistSort = "recommended" | "deadline" | "score" | "recent";
 
 function csvToList(value: string): string[] {
   return value
@@ -140,6 +142,9 @@ export default function App() {
   // Approval note draft state
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [showClosed, setShowClosed] = useState(false);
+  const [shortlistQuery, setShortlistQuery] = useState("");
+  const [shortlistFilter, setShortlistFilter] = useState<ShortlistFilter>("all");
+  const [shortlistSort, setShortlistSort] = useState<ShortlistSort>("recommended");
 
   // Owner-only account management
   const [adminAccounts, setAdminAccounts] = useState<AdminAccount[]>([]);
@@ -321,12 +326,42 @@ export default function App() {
     }
   }, [authState, loadAllData]);
 
-  const grouped = useMemo(() => {
-    const needsReview = opportunities.filter((o) => o.status === "needs_review");
-    const active = opportunities.filter((o) => o.status === "new" || o.status === "accepted");
-    const skipped = opportunities.filter((o) => o.status === "skipped");
-    const closed = opportunities.filter((o) => o.status === "closed");
-    return { needsReview, active, skipped, closed };
+  const visibleGroups = useMemo(() => {
+    const term = shortlistQuery.trim().toLowerCase();
+    const visible = opportunities.filter((opportunity) => {
+      const matchesSearch = !term || [opportunity.title, opportunity.type, opportunity.url]
+        .some((value) => value.toLowerCase().includes(term));
+      const matchesFilter =
+        shortlistFilter === "all" ||
+        (shortlistFilter === "due-soon" && opportunity.days_left !== null && opportunity.days_left >= 0 && opportunity.days_left <= 7) ||
+        (shortlistFilter === "missing-docs" && (opportunity.missing_docs.length + opportunity.unreadable_docs.length + opportunity.expired_docs.length > 0)) ||
+        (shortlistFilter === "accepted" && opportunity.status === "accepted");
+      return matchesSearch && matchesFilter;
+    });
+
+    visible.sort((a, b) => {
+      if (shortlistSort === "deadline") return (a.days_left ?? Number.POSITIVE_INFINITY) - (b.days_left ?? Number.POSITIVE_INFINITY);
+      if (shortlistSort === "score") return (b.score ?? -1) - (a.score ?? -1);
+      if (shortlistSort === "recent") return new Date(b.updated_at ?? 0).getTime() - new Date(a.updated_at ?? 0).getTime();
+      return (b.score ?? -1) - (a.score ?? -1) || (a.days_left ?? Number.POSITIVE_INFINITY) - (b.days_left ?? Number.POSITIVE_INFINITY);
+    });
+
+    return {
+      needsReview: visible.filter((opportunity) => opportunity.status === "needs_review"),
+      active: visible.filter((opportunity) => opportunity.status === "new" || opportunity.status === "accepted"),
+      skipped: visible.filter((opportunity) => opportunity.status === "skipped"),
+      closed: visible.filter((opportunity) => opportunity.status === "closed"),
+    };
+  }, [opportunities, shortlistQuery, shortlistFilter, shortlistSort]);
+
+  const shortlistStats = useMemo(() => {
+    const tracked = opportunities.filter((opportunity) => opportunity.status !== "closed" && opportunity.status !== "skipped");
+    return {
+      tracked: tracked.length,
+      dueSoon: tracked.filter((opportunity) => opportunity.days_left !== null && opportunity.days_left >= 0 && opportunity.days_left <= 7).length,
+      missingDocs: tracked.filter((opportunity) => opportunity.missing_docs.length + opportunity.unreadable_docs.length + opportunity.expired_docs.length > 0).length,
+      accepted: opportunities.filter((opportunity) => opportunity.status === "accepted").length,
+    };
   }, [opportunities]);
 
   const pendingApprovals = actions.filter((a) => a.state === "pending").length;
@@ -961,6 +996,64 @@ export default function App() {
               </div>
             )}
 
+            {!dataLoading && opportunities.length > 0 && (
+              <section className="space-y-4 rounded-2xl border border-orange-100 bg-white p-4 shadow-sm shadow-orange-950/[0.03] sm:p-5">
+                <div className="flex flex-wrap items-end justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-stone-900">Your opportunity pulse</h2>
+                    <p className="mt-0.5 text-xs text-stone-500">A quick view of what needs attention.</p>
+                  </div>
+                  <span className="text-[11px] font-medium text-stone-400">Select a tile to filter</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {([
+                    { key: "all", label: "Tracked", count: shortlistStats.tracked },
+                    { key: "due-soon", label: "Due in 7 days", count: shortlistStats.dueSoon },
+                    { key: "missing-docs", label: "Document gaps", count: shortlistStats.missingDocs },
+                    { key: "accepted", label: "Accepted", count: shortlistStats.accepted },
+                  ] as const).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      aria-pressed={shortlistFilter === item.key}
+                      onClick={() => setShortlistFilter(item.key)}
+                      className={`rounded-xl border px-3 py-2.5 text-left transition ${
+                        shortlistFilter === item.key
+                          ? "border-orange-300 bg-orange-50 ring-1 ring-inset ring-orange-200"
+                          : "border-stone-200 bg-white hover:border-orange-200 hover:bg-orange-50/50"
+                      }`}
+                    >
+                      <span className="block text-xl font-bold leading-none text-stone-900">{item.count}</span>
+                      <span className="mt-1 block text-[11px] font-medium text-stone-500">{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_190px]">
+                  <label className="sr-only" htmlFor="shortlist-search">Search opportunities</label>
+                  <input
+                    id="shortlist-search"
+                    type="search"
+                    value={shortlistQuery}
+                    onChange={(event) => setShortlistQuery(event.target.value)}
+                    placeholder="Search by title, type, or link"
+                    className={inputClass}
+                  />
+                  <label className="sr-only" htmlFor="shortlist-sort">Sort opportunities</label>
+                  <select
+                    id="shortlist-sort"
+                    value={shortlistSort}
+                    onChange={(event) => setShortlistSort(event.target.value as ShortlistSort)}
+                    className={inputClass}
+                  >
+                    <option value="recommended">Sort: Recommended</option>
+                    <option value="deadline">Sort: Deadline soonest</option>
+                    <option value="score">Sort: Best match</option>
+                    <option value="recent">Sort: Recently updated</option>
+                  </select>
+                </div>
+              </section>
+            )}
+
             {dataLoading && opportunities.length === 0 ? (
               <div className="rounded-2xl border border-orange-100 bg-white p-8 text-center text-sm text-stone-500">
                 <span className="mr-2 inline-block h-2 w-2 animate-pulse rounded-full bg-orange-500" />
@@ -968,15 +1061,15 @@ export default function App() {
               </div>
             ) : (
               <>
-                {grouped.needsReview.length > 0 && (
+                {visibleGroups.needsReview.length > 0 && (
                   <section className="space-y-3">
                     <div className="flex items-center gap-2">
                       <span className="h-2 w-2 rounded-full bg-amber-500" />
                       <h2 className="text-xs font-bold uppercase tracking-wider text-amber-800">
-                        Needs review ({grouped.needsReview.length})
+                        Needs review ({visibleGroups.needsReview.length})
                       </h2>
                     </div>
-                    <div className="space-y-3">{grouped.needsReview.map(renderOpportunityCard)}</div>
+                    <div className="space-y-3">{visibleGroups.needsReview.map(renderOpportunityCard)}</div>
                   </section>
                 )}
 
@@ -984,49 +1077,63 @@ export default function App() {
                   <div className="flex items-center gap-2">
                     <span className="h-2 w-2 rounded-full bg-orange-500" />
                     <h2 className="text-xs font-bold uppercase tracking-wider text-orange-700">
-                      Shortlist ({grouped.active.length})
+                      Shortlist ({visibleGroups.active.length})
                     </h2>
                   </div>
-                  {grouped.active.length === 0 ? (
+                  {visibleGroups.active.length === 0 ? (
                     <div className="rounded-2xl border border-dashed border-orange-200 bg-white p-8 text-center text-sm text-stone-500">
-                      {dataError
-                        ? "Listings could not be displayed because loading failed."
-                        : searchStatus?.status === "running"
-                          ? "Searching for opportunities now… new matches will appear automatically."
-                          : (
-                              <>
-                                No active opportunities yet. Use{" "}
-                                <strong className="text-orange-700">Add listing</strong> to paste a
-                                link or click <strong className="text-orange-700">Search now</strong>.
-                              </>
-                            )}
+                      {shortlistQuery.trim() || shortlistFilter !== "all" ? (
+                        <div className="space-y-2">
+                          <p>No opportunities match these filters.</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShortlistQuery("");
+                              setShortlistFilter("all");
+                            }}
+                            className="font-semibold text-orange-700 hover:text-orange-800"
+                          >
+                            Clear filters
+                          </button>
+                        </div>
+                      ) : dataError ? (
+                        "Listings could not be displayed because loading failed."
+                      ) : searchStatus?.status === "running" ? (
+                        "Searching for opportunities now… new matches will appear automatically."
+                      ) : (
+                        <>
+                          No active opportunities yet. Use{" "}
+                          <strong className="text-orange-700">Add listing</strong> to paste a link or click{" "}
+                          <strong className="text-orange-700">Search now</strong>.
+                        </>
+                      )}
                     </div>
                   ) : (
-                    <div className="space-y-3">{grouped.active.map(renderOpportunityCard)}</div>
+                    <div className="space-y-3">{visibleGroups.active.map(renderOpportunityCard)}</div>
                   )}
                 </section>
 
-                {(grouped.skipped.length > 0 || grouped.closed.length > 0) && (
+                {(visibleGroups.skipped.length > 0 || visibleGroups.closed.length > 0) && (
                   <section className="space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h2 className="text-xs font-bold uppercase tracking-wider text-stone-500">
-                        Skipped ({grouped.skipped.length})
-                        {showClosed ? ` · Closed (${grouped.closed.length})` : ""}
+                        Skipped ({visibleGroups.skipped.length})
+                        {showClosed ? ` · Closed (${visibleGroups.closed.length})` : ""}
                       </h2>
-                      {grouped.closed.length > 0 && (
+                      {visibleGroups.closed.length > 0 && (
                         <button
                           type="button"
                           onClick={() => setShowClosed((prev) => !prev)}
                           className="rounded-lg border border-orange-200 bg-white px-3 py-1 text-xs font-medium text-orange-700 transition hover:bg-orange-50"
                         >
-                          {showClosed ? "Hide closed" : `Show closed (${grouped.closed.length})`}
+                          {showClosed ? "Hide closed" : `Show closed (${visibleGroups.closed.length})`}
                         </button>
                       )}
                     </div>
-                    {(grouped.skipped.length > 0 || showClosed) && (
+                    {(visibleGroups.skipped.length > 0 || showClosed) && (
                       <div className="space-y-3 opacity-85">
-                        {grouped.skipped.map(renderOpportunityCard)}
-                        {showClosed && grouped.closed.map(renderOpportunityCard)}
+                        {visibleGroups.skipped.map(renderOpportunityCard)}
+                        {showClosed && visibleGroups.closed.map(renderOpportunityCard)}
                       </div>
                     )}
                   </section>
