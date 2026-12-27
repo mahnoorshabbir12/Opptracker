@@ -1,14 +1,12 @@
-from datetime import date
 import hashlib
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
 from app.bootstrap import get_or_create_profile
 from app.db import get_db
-from app.models import Opportunity, Profile, RunLog, User
+from app.models import Opportunity, RunLog, User
 from app.schemas import OpportunityCreateRequest, OpportunityPatchRequest, OpportunityResponse
 from app.services.extractor import (
     DailyBudgetExhaustedError,
@@ -22,7 +20,8 @@ from app.services.document_service import (
     evaluate_documents_readiness,
     get_user_document_metadata,
 )
-from app.services.pipeline import compute_days_left, evaluate_opportunity
+from app.services.pipeline import compute_days_left
+from app.services.discovery_graph import run_candidate_graph
 from app.services.url_guard import UnsafeURLError
 
 router = APIRouter(
@@ -30,19 +29,6 @@ router = APIRouter(
     tags=["opportunities"],
     dependencies=[Depends(get_current_user)],
 )
-
-
-def _profile_to_dict(profile: Profile) -> dict:
-    return {
-        "degree": profile.degree,
-        "semester": profile.semester,
-        "cgpa": profile.cgpa,
-        "nationality": profile.nationality,
-        "skills": list(profile.skills or []),
-        "interests": list(profile.interests or []),
-        "target_countries": list(profile.target_countries or []),
-        "documents_ready": list(profile.documents_ready or []),
-    }
 
 
 def _opp_to_response(
@@ -176,39 +162,38 @@ def create_opportunity(
             detail=f"Extraction failed: {exc}",
         ) from exc
 
-    profile = get_or_create_profile(db, current_user.id)
     uploaded_docs = get_user_document_metadata(db, current_user.id)
-    evaluated = evaluate_opportunity(
-        deadline=extracted.deadline,
-        eligibility_rules=extracted.eligibility.model_dump(mode="json"),
-        required_docs=extracted.required_docs,
-        opportunity_terms=extracted.skills_interests or [extracted.title, extracted.type],
-        profile=_profile_to_dict(profile),
-        uploaded_docs=uploaded_docs,
-    )
-
-    opp = Opportunity(
-        user_id=current_user.id,
-        url=canonical_url,
-        title=extracted.title,
-        type=extracted.type,
-        deadline=extracted.deadline,
-        eligibility=extracted.eligibility.model_dump(mode="json"),
-        required_docs=extracted.required_docs,
-        fit=evaluated["fit"],
-        score=evaluated["score"],
-        status=evaluated["status"],
-    )
-    db.add(opp)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
+    candidate = {
+        "url": canonical_url,
+        "title": extracted.title,
+        "type": extracted.type,
+        "deadline": extracted.deadline,
+        "eligibility_rules": extracted.eligibility.model_dump(mode="json"),
+        "required_docs": list(extracted.required_docs),
+        "opportunity_terms": list(extracted.skills_interests or [extracted.title, extracted.type]),
+        "current_status": None,
+    }
+    state = run_candidate_graph(db, user_id=current_user.id, candidate=candidate)
+    if int(state.get("added", 0)) == 0:
+        if state.get("eligibility", {}).get("eligible"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An opportunity with this URL already exists.",
+            )
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An opportunity with this URL already exists.",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="This opportunity does not match the eligibility details in your profile.",
         )
-    db.refresh(opp)
+    opp = (
+        db.query(Opportunity)
+        .filter(Opportunity.user_id == current_user.id, Opportunity.url == canonical_url)
+        .first()
+    )
+    if opp is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The action specialist could not persist the opportunity.",
+        )
 
     return {"data": _opp_to_response(opp, uploaded_docs).model_dump(mode="json")}
 
@@ -228,35 +213,24 @@ def patch_opportunity(
     if opp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
 
-    if payload.clear_deadline:
-        opp.deadline = None
-    elif payload.deadline is not None:
-        opp.deadline = payload.deadline
-
-    if payload.status is not None:
-        opp.status = payload.status
-
-    profile = get_or_create_profile(db, current_user.id)
+    updated_deadline = None if payload.clear_deadline else payload.deadline or opp.deadline
+    updated_status = payload.status or opp.status
     uploaded_docs = get_user_document_metadata(db, current_user.id)
-    evaluated = evaluate_opportunity(
-        deadline=opp.deadline,
-        eligibility_rules=dict(opp.eligibility or {}),
-        required_docs=list(opp.required_docs or []),
-        opportunity_terms=[opp.title, opp.type],
-        profile=_profile_to_dict(profile),
-        current_status=opp.status,
-        uploaded_docs=uploaded_docs,
+    candidate = {
+        "url": opp.url,
+        "title": opp.title,
+        "type": opp.type,
+        "deadline": updated_deadline,
+        "eligibility_rules": dict(opp.eligibility or {}),
+        "required_docs": list(opp.required_docs or []),
+        "opportunity_terms": [opp.title, opp.type],
+        "current_status": updated_status,
+    }
+    run_candidate_graph(
+        db,
+        user_id=current_user.id,
+        candidate=candidate,
+        target_opportunity_id=opp.id,
     )
-    opp.fit = evaluated["fit"]
-    opp.score = evaluated["score"]
-    if payload.status is None:
-        opp.status = evaluated["status"]
-
-    db.commit()
-    if payload.status == "accepted" and opp.deadline is not None:
-        from app.routes.actions import ensure_pending_action_for_opportunity
-
-        ensure_pending_action_for_opportunity(db, current_user, opp)
-        db.commit()
     db.refresh(opp)
     return {"data": _opp_to_response(opp, uploaded_docs).model_dump(mode="json")}

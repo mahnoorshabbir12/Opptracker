@@ -449,173 +449,37 @@ def execute_daily_run(
     fetch_fn=None,
     extract_fn=None,
 ) -> RunLog:
-    """Execute one user-scoped discovery run bounded by per-user/global daily limits."""
+    """Execute the user-scoped LangGraph discovery coordinator and finalize its run log."""
     run = db.query(RunLog).filter(RunLog.id == run_id).first()
     if run is None:
         raise ValueError(f"RunLog {run_id} not found")
     if user_id != run.user_id:
         raise ValueError("Run does not belong to this user")
 
-    active_search = search_fn or tavily_search
-    active_fetch = fetch_fn or fetch_public_page
-    active_extract = extract_fn or extract_opportunity_from_text
-
-    profile = db.query(Profile).filter(Profile.user_id == user_id).first()
-    if profile is None:
-        profile = Profile(
-            user_id=user_id,
-            degree="",
-            semester=1,
-            cgpa=None,
-            nationality="",
-            skills=[],
-            interests=[],
-            target_countries=[],
-            documents_ready=[],
-        )
-        db.add(profile)
-        db.commit()
-        db.refresh(profile)
-
-    profile_dict = {
-        "degree": profile.degree,
-        "semester": profile.semester,
-        "cgpa": profile.cgpa,
-        "nationality": profile.nationality,
-        "skills": list(profile.skills or []),
-        "interests": list(profile.interests or []),
-        "target_countries": list(profile.target_countries or []),
-        "documents_ready": list(profile.documents_ready or []),
-    }
-    uploaded_docs = get_user_document_metadata(db, user_id)
-
-    opp_scope = db.query(Opportunity.url).filter(Opportunity.user_id == user_id)
-    known_urls = {row[0] for row in opp_scope.all()}
-    errors: list[str] = []
     found = 0
     added = 0
     searches_used = 0
-    budget_exhausted = False
-
+    errors: list[str] = []
     try:
-        remaining_today = get_remaining_daily_searches(db, user_id=user_id)
-        allowed_searches = min(MAX_SEARCHES_PER_RUN, remaining_today)
-        if allowed_searches == 0:
-            errors.append("Daily Tavily search quota reached for this user or globally.")
-        queries = build_search_queries(profile)[:allowed_searches]
-        for query in queries:
-            if added >= MAX_NEW_LISTINGS_PER_RUN or budget_exhausted:
-                break
-            searches_used += 1
-            run.searches_used = searches_used
-            db.commit()
-            try:
-                results = active_search(query)
-            except Exception as exc:
-                errors.append(f"Search failed ({query[:40]}): {exc}")
-                continue
+        from app.services.discovery_graph import run_discovery_graph
 
-            for item in sort_results_preferring_official(results):
-                if added >= MAX_NEW_LISTINGS_PER_RUN or budget_exhausted:
-                    break
-                url = str(item.get("url") or "").strip()
-                if not url or url in known_urls:
-                    continue
-                if is_excluded_source_url(url):
-                    continue
-                found += 1
-                known_urls.add(url)
-
-                try:
-                    html_or_text = active_fetch(url)
-                    cleaned = strip_html_to_main_text(html_or_text)
-                    from app.services.extractor import consume_daily_groq_tokens, estimate_tokens
-
-                    consume_daily_groq_tokens(db, estimate_tokens(cleaned) + 600, user_id=user_id)
-                    extracted = active_extract(text=cleaned, url=url)
-                except DailyBudgetExhaustedError as exc:
-                    errors.append(str(exc))
-                    budget_exhausted = True
-                    break
-                except UnsafeURLError as exc:
-                    errors.append(f"Blocked unsafe URL {url}: {exc}")
-                    continue
-                except Exception as exc:
-                    errors.append(f"Failed listing {url}: {exc}")
-                    continue
-
-                is_specific, skip_reason = is_single_opportunity_listing(url, extracted.title)
-                if not is_specific:
-                    logger.info("Skipping non-specific listing %s: %s", url, skip_reason)
-                    continue
-
-                hs_only, hs_reason = is_high_school_only(
-                    extracted.title,
-                    extracted.eligibility.model_dump(mode="json"),
-                )
-                if hs_only:
-                    logger.info("Skipping high-school-only listing %s: %s", url, hs_reason)
-                    continue
-
-                # Skip listings whose deadline has already passed (never store dead items)
-                if extracted.deadline is not None and extracted.deadline < date.today():
-                    logger.info("Skipping expired listing %s (deadline=%s)", url, extracted.deadline)
-                    continue
-
-                evaluated = evaluate_opportunity(
-                    deadline=extracted.deadline,
-                    eligibility_rules=extracted.eligibility.model_dump(mode="json"),
-                    required_docs=extracted.required_docs,
-                    opportunity_terms=extracted.skills_interests or [extracted.title, extracted.type],
-                    profile=profile_dict,
-                    title=extracted.title,
-                    uploaded_docs=uploaded_docs,
-                )
-
-                opp = Opportunity(
-                    user_id=user_id,
-                    url=url,
-                    title=extracted.title,
-                    type=extracted.type,
-                    deadline=extracted.deadline,
-                    eligibility=extracted.eligibility.model_dump(mode="json"),
-                    required_docs=extracted.required_docs,
-                    fit=evaluated["fit"],
-                    score=evaluated["score"],
-                    status=evaluated["status"],
-                )
-                db.add(opp)
-                db.commit()
-                added += 1
-                run.found = found
-                run.added = added
-                db.commit()
-
-        # Gmail reading is owner-only and off by default; imap_reader also enforces ownership.
-        if get_settings().imap_enabled:
-            try:
-                from app.services.imap_reader import process_forwarded_emails
-
-                email_res = process_forwarded_emails(db, profile_dict, user_id=user_id)
-                added += email_res["added"]
-                found += email_res["added"]
-                errors.extend(email_res["errors"])
-            except Exception as exc:
-                errors.append(f"IMAP reader error: {exc}")
-
-        deduplicate_opportunities(db, user_id=user_id)
-        _refresh_existing_opportunities(
-            db, profile_dict, user_id=user_id, uploaded_docs=uploaded_docs
+        state = run_discovery_graph(
+            db,
+            run_id,
+            user_id=user_id,
+            search_fn=search_fn,
+            fetch_fn=fetch_fn,
+            extract_fn=extract_fn,
+            max_searches=MAX_SEARCHES_PER_RUN,
+            max_new_listings=MAX_NEW_LISTINGS_PER_RUN,
         )
-
-        # v2 Feature 2: Send due email reminders (per-user, accepted + approved, idempotent)
-        try:
-            from app.services.email_service import send_due_email_reminders
-
-            rem_res = send_due_email_reminders(db, user_id=user_id)
-            errors.extend(rem_res["errors"])
-        except Exception as exc:
-            errors.append(f"Email reminder error: {exc}")
+        found = int(state.get("found", 0))
+        added = int(state.get("added", 0))
+        searches_used = int(state.get("searches_used", 0))
+        errors = list(state.get("errors") or [])
+    except Exception as exc:
+        errors.append(f"Discovery coordinator failed: {exc}")
+        raise
     finally:
         from sqlalchemy.exc import OperationalError
 
@@ -629,8 +493,7 @@ def execute_daily_run(
             db.commit()
             db.refresh(run)
         except OperationalError:
-            # Neon SSL connection dropped mid-run: roll back dead session and record
-            # final status on a fresh connection so RunLog never stays stuck in "running".
+            # Neon SSL may drop mid-run; record the completed result on a fresh session.
             try:
                 db.rollback()
             except Exception:
