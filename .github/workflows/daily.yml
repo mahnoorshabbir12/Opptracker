@@ -32,14 +32,14 @@ jobs:
           echo "Failed to trigger daily run after 3 minutes."
           exit 1
 
-      - name: Poll status every minute until finished (keeps free Render awake)
+      - name: Poll status every minute until ended (keeps free Render awake)
         run: |
           set -e
           for i in $(seq 1 30); do
             BODY=$(curl -sf -H "X-Cron-Secret: $CRON_SECRET" "$RENDER_URL/internal/daily/status")
             echo "Poll $i: $BODY"
             STATE=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['data']['status'])" "$BODY")
-            if [ "$STATE" = "finished" ] || [ "$STATE" = "dead" ] || [ "$STATE" = "idle" ]; then
+            if [ "$STATE" = "completed" ] || [ "$STATE" = "interrupted" ] || [ "$STATE" = "dead" ] || [ "$STATE" = "idle" ]; then
               echo "Daily run ended with state: $STATE"
               exit 0
             fi
