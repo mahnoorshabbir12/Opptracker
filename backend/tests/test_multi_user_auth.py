@@ -142,7 +142,7 @@ def test_password_reset_invalidates_all_existing_sessions(client, db_session, mo
 
     # Simulate a password rotation (CLI / bootstrap) that bumps session_valid_from.
     owner.password_hash = hash_password("rotated-owner-password")
-    owner.session_valid_from = datetime.utcfromtimestamp(base_ts + 1)
+    owner.session_valid_from = datetime.fromtimestamp(base_ts + 1, tz=timezone.utc)
     db_session.commit()
 
     assert client.get("/api/session").status_code == 401
