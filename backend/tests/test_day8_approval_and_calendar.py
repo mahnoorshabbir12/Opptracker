@@ -7,6 +7,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.models import Action, Opportunity
 from app.services.approval_graph import resume_approval_thread, start_approval_thread
 from app.services.calendar_service import build_proposed_events, create_all_day_events
+from tests.helpers import OWNER_CALENDAR_ID, OWNER_EMAIL, OWNER_PASSWORD, login, make_owner
 
 
 class _FakeEventsResource:
@@ -33,8 +34,16 @@ class _FakeCalendarClient:
         return self.events_resource
 
 
-def _login(client) -> None:
-    assert client.post("/api/login", json={"password": "test-secret-pass"}).status_code == 200
+def _login(client, db_session, calendar_id=OWNER_CALENDAR_ID):
+    owner = make_owner(db_session)
+    if calendar_id:
+        from app.bootstrap import get_or_create_profile
+
+        profile = get_or_create_profile(db_session, owner.id)
+        profile.calendar_id = calendar_id
+        db_session.commit()
+    login(client, OWNER_EMAIL, OWNER_PASSWORD)
+    return owner
 
 
 def test_build_proposed_events_creates_four_all_day_offsets():
@@ -52,28 +61,51 @@ def test_build_proposed_events_creates_four_all_day_offsets():
     ]
 
 
-def test_calendar_creation_is_idempotent_and_uses_default_reminders():
+def test_calendar_creation_is_idempotent_and_uses_assigned_calendar():
     fake = _FakeCalendarClient()
     events = build_proposed_events("CERN", date(2027, 3, 1), "https://example.org/cern")
 
-    ids_first = create_all_day_events(events, existing_event_ids=[], calendar_client=fake)
+    ids_first = create_all_day_events(
+        events,
+        existing_event_ids=[],
+        calendar_client=fake,
+        calendar_id=OWNER_CALENDAR_ID,
+    )
     assert len(ids_first) == 4
     assert len(fake.events_resource.inserted) == 4
+    assert all(r["calendarId"] == OWNER_CALENDAR_ID for r in fake.events_resource.inserted)
     # Must rely on calendar defaults, never per-event overrides
     assert fake.events_resource.inserted[0]["body"]["reminders"] == {"useDefault": True}
 
     # Retry with stored IDs must NOT insert duplicates
-    ids_second = create_all_day_events(events, existing_event_ids=ids_first, calendar_client=fake)
+    ids_second = create_all_day_events(
+        events,
+        existing_event_ids=ids_first,
+        calendar_client=fake,
+        calendar_id=OWNER_CALENDAR_ID,
+    )
     assert ids_second == ids_first
     assert len(fake.events_resource.inserted) == 4
+
+
+def test_calendar_creation_without_calendar_id_creates_no_events():
+    import pytest
+
+    fake = _FakeCalendarClient()
+    events = build_proposed_events("CERN", date(2027, 3, 1), "https://example.org/cern")
+    with pytest.raises(RuntimeError, match="No calendar ID"):
+        create_all_day_events(events, existing_event_ids=[], calendar_client=fake, calendar_id=None)
+    assert fake.events_resource.inserted == []
 
 
 def test_langgraph_approval_interrupt_and_resume():
     saver = InMemorySaver()
     events = build_proposed_events("MITACS", date(2027, 4, 15), "https://example.org/mitacs")
+    thread_id = "user-test-user:thread-test-1"
 
     paused = start_approval_thread(
-        thread_id="thread-test-1",
+        user_id="test-user",
+        thread_id=thread_id,
         action_id="act-1",
         opportunity_id="opp-1",
         title="MITACS",
@@ -86,7 +118,8 @@ def test_langgraph_approval_interrupt_and_resume():
     assert "__interrupt__" in paused
 
     resumed = resume_approval_thread(
-        thread_id="thread-test-1",
+        user_id="test-user",
+        thread_id=thread_id,
         decision="approve",
         note="Get transcript + SOP",
         checkpointer=saver,
@@ -97,21 +130,24 @@ def test_langgraph_approval_interrupt_and_resume():
 
 
 def test_action_approve_creates_4_events_once_and_reject_creates_none(client, db_session, monkeypatch):
-    _login(client)
+    owner = _login(client, db_session)
     fake_cal = _FakeCalendarClient()
 
     import app.routes.actions as action_routes
 
-    def _mock_create(proposed_events, existing_event_ids=None, calendar_client=None):
+    def _mock_create(proposed_events, existing_event_ids=None, calendar_client=None, calendar_id=None):
+        assert calendar_id == OWNER_CALENDAR_ID
         return create_all_day_events(
             proposed_events,
             existing_event_ids=existing_event_ids,
             calendar_client=fake_cal,
+            calendar_id=calendar_id,
         )
 
     monkeypatch.setattr(action_routes, "create_all_day_events", _mock_create)
 
     opp_approve = Opportunity(
+        user_id=owner.id,
         url="https://example.org/approve-me",
         title="Approve Me Fellowship",
         type="scholarship",
@@ -121,6 +157,7 @@ def test_action_approve_creates_4_events_once_and_reject_creates_none(client, db
         status="new",
     )
     opp_reject = Opportunity(
+        user_id=owner.id,
         url="https://example.org/reject-me",
         title="Reject Me Internship",
         type="internship",

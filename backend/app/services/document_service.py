@@ -5,6 +5,10 @@ from io import BytesIO
 import re
 from typing import Any
 
+from sqlalchemy.orm import Session
+
+from app.models import Document
+
 MAX_DOCUMENT_BYTES = 2 * 1024 * 1024  # 2 MB strictly enforced on the server
 PDF_MAGIC_BYTES = b"%PDF-"
 
@@ -123,3 +127,21 @@ def evaluate_documents_readiness(
         "expired": expired,
         "needs_review": bool(unreadable or expired),
     }
+
+
+def get_user_document_metadata(db: Session, user_id: str) -> list[dict[str, Any]]:
+    """Return readiness metadata for one user's uploads without loading PDF bytes."""
+    documents = (
+        db.query(Document.doc_type, Document.issued_date, Document.is_readable)
+        .filter(Document.user_id == user_id)
+        .order_by(Document.updated_at.desc())
+        .all()
+    )
+    return [
+        {
+            "doc_type": doc.doc_type,
+            "issued_date": doc.issued_date,
+            "is_readable": doc.is_readable,
+        }
+        for doc in documents
+    ]

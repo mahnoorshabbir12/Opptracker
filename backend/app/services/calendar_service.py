@@ -30,9 +30,11 @@ def create_all_day_events(
     proposed_events: list[dict[str, Any]],
     existing_event_ids: list[str] | None = None,
     calendar_client: Any | None = None,
+    calendar_id: str | None = None,
 ) -> list[str]:
-    """Create all-day events in the OppTracker calendar idempotently.
+    """Create all-day events in the user's assigned calendar idempotently.
 
+    - Never falls back to a global/env calendar ID; no ID means no events.
     - Never sets per-event reminder overrides (they belong to the service account).
     - Skips creation for events already stored in `existing_event_ids` so retries never duplicate.
     """
@@ -40,15 +42,15 @@ def create_all_day_events(
     if len(existing) >= len(proposed_events):
         return existing
 
-    service = calendar_client
-    calendar_id = get_settings().calendar_id
+    target_calendar_id = (calendar_id or "").strip()
+    if not target_calendar_id:
+        raise RuntimeError("No calendar ID is assigned to this user; refusing to create events.")
 
+    service = calendar_client
     if service is None:
         settings = get_settings()
-        if not settings.google_service_account_json or not settings.calendar_id:
-            raise RuntimeError(
-                "GOOGLE_SERVICE_ACCOUNT_JSON and CALENDAR_ID must be configured."
-            )
+        if not settings.google_service_account_json:
+            raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON must be configured.")
         from google.oauth2 import service_account
         from googleapiclient.discovery import build
 
@@ -58,7 +60,6 @@ def create_all_day_events(
             scopes=["https://www.googleapis.com/auth/calendar.events"],
         )
         service = build("calendar", "v3", credentials=credentials, cache_discovery=False)
-        calendar_id = settings.calendar_id
 
     created_ids = list(existing)
     for event in proposed_events[len(existing) :]:
@@ -72,7 +73,7 @@ def create_all_day_events(
             # Rely on OppTracker calendar default notifications, never per-event overrides.
             "reminders": {"useDefault": True},
         }
-        created = service.events().insert(calendarId=calendar_id, body=body).execute()
+        created = service.events().insert(calendarId=target_calendar_id, body=body).execute()
         created_ids.append(str(created["id"]))
 
     return created_ids

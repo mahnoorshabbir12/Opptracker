@@ -31,6 +31,7 @@ class ProfilePayload(BaseModel):
     interests: list[str] = Field(default_factory=list, max_length=100)
     target_countries: list[str] = Field(default_factory=list, max_length=100)
     documents_ready: list[str] = Field(default_factory=list, max_length=100)
+    calendar_id: str | None = Field(default=None, max_length=320)
     email_reminders_enabled: bool = False
     reminder_email: str | None = Field(default=None, max_length=320)
 
@@ -38,6 +39,11 @@ class ProfilePayload(BaseModel):
     @classmethod
     def _strip_text(cls, v: str) -> str:
         return v.strip()
+
+    @field_validator("calendar_id")
+    @classmethod
+    def _strip_calendar(cls, v: str | None) -> str | None:
+        return (v or "").strip() or None
 
     @field_validator("skills", "interests", "target_countries", "documents_ready")
     @classmethod
@@ -47,7 +53,23 @@ class ProfilePayload(BaseModel):
 
 class ProfileResponse(ProfilePayload):
     id: str
+    email_verified: bool = False
+    is_owner: bool = False
+    can_enable_reminders: bool = False
+    reminders_disabled_reason: str | None = None
     updated_at: datetime | None = None
+
+
+class AdminCreateAccountRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    name: str = Field(default="", max_length=120)
+    password: str = Field(min_length=8, max_length=256)
+    role: Literal["user", "demo"] = "user"
+    calendar_id: str | None = Field(default=None, max_length=320)
+
+
+class AdminAssignCalendarRequest(BaseModel):
+    calendar_id: str | None = Field(default=None, max_length=320)
 
 
 class EligibilityRules(BaseModel):
@@ -111,6 +133,8 @@ class OpportunityResponse(BaseModel):
     eligibility: dict[str, Any] = Field(default_factory=dict)
     required_docs: list[str] = Field(default_factory=list)
     missing_docs: list[str] = Field(default_factory=list)
+    unreadable_docs: list[str] = Field(default_factory=list)
+    expired_docs: list[str] = Field(default_factory=list)
     fit: float | None = None
     score: float | None = None
     urgency: str | None = None

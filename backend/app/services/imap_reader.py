@@ -21,7 +21,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.models import Opportunity, ProcessedEmail
+from app.models import Opportunity, ProcessedEmail, User
 from app.services.extractor import (
     DailyBudgetExhaustedError,
     MAX_EXTRACTION_CHARS,
@@ -31,6 +31,7 @@ from app.services.extractor import (
     strip_html_to_main_text,
 )
 from app.services.pipeline import evaluate_opportunity
+from app.services.document_service import get_user_document_metadata
 from app.services.url_guard import UnsafeURLError, validate_public_url
 
 logger = logging.getLogger(__name__)
@@ -189,13 +190,14 @@ def process_forwarded_emails(
     db: Session,
     profile_dict: dict[str, Any],
     *,
+    user_id: str | None = None,
     fetch_fn=None,
     extract_fn=None,
     url_validator=None,
     allowed_senders: set[str] | None = None,
     enabled: bool | None = None,
 ) -> dict[str, Any]:
-    """Process new allowlisted forwarded emails into opportunities."""
+    """Process forwarded emails into the owner's opportunities ONLY (owner-only, off by default)."""
     settings = get_settings()
     is_enabled = enabled if enabled is not None else settings.imap_enabled
     allowlist = allowed_senders if allowed_senders is not None else settings.allowed_imap_senders
@@ -206,9 +208,15 @@ def process_forwarded_emails(
     if not allowlist:
         return summary
 
+    owner = db.query(User).filter(User.role == "owner", User.is_active.is_(True)).first()
+    if owner is None or user_id != owner.id:
+        summary["errors"].append("Gmail reading is owner-only; skipped.")
+        return summary
+
     active_fetch = fetch_fn or fetch_raw_messages_imap
     active_extract = extract_fn or extract_opportunity_from_text
     validator = url_validator or validate_public_url
+    uploaded_docs = get_user_document_metadata(db, owner.id)
 
     try:
         raw_messages = active_fetch()
@@ -231,7 +239,11 @@ def process_forwarded_emails(
         if not message_id:
             message_id = f"hash:{hashlib.sha256(raw).hexdigest()}"
 
-        already = db.query(ProcessedEmail).filter(ProcessedEmail.message_id == message_id).first()
+        already = (
+            db.query(ProcessedEmail)
+            .filter(ProcessedEmail.user_id == owner.id, ProcessedEmail.message_id == message_id)
+            .first()
+        )
         if already is not None:
             summary["skipped"] += 1
             continue
@@ -249,7 +261,7 @@ def process_forwarded_emails(
         source_url = _extract_first_safe_url(combined_text, message_id, url_validator=validator)
 
         try:
-            consume_daily_groq_tokens(db, estimate_tokens(combined_text) + 600)
+            consume_daily_groq_tokens(db, estimate_tokens(combined_text) + 600, user_id=owner.id)
             extracted = active_extract(text=combined_text, url=source_url)
         except DailyBudgetExhaustedError as exc:
             summary["errors"].append(str(exc))
@@ -267,7 +279,11 @@ def process_forwarded_emails(
             except UnsafeURLError:
                 final_url = source_url
 
-        existing_opp = db.query(Opportunity).filter(Opportunity.url == final_url).first()
+        existing_opp = (
+            db.query(Opportunity)
+            .filter(Opportunity.user_id == owner.id, Opportunity.url == final_url)
+            .first()
+        )
         outcome = "duplicate"
         opp_id: str | None = existing_opp.id if existing_opp else None
 
@@ -278,8 +294,10 @@ def process_forwarded_emails(
                 required_docs=extracted.required_docs,
                 opportunity_terms=extracted.skills_interests or [extracted.title, extracted.type],
                 profile=profile_dict,
+                uploaded_docs=uploaded_docs,
             )
             opp = Opportunity(
+                user_id=owner.id,
                 url=final_url,
                 title=extracted.title,
                 type=extracted.type,
@@ -299,6 +317,7 @@ def process_forwarded_emails(
         # Record Message-ID ONLY AFTER processing succeeds.
         db.add(
             ProcessedEmail(
+                user_id=owner.id,
                 message_id=message_id,
                 subject=subject[:500],
                 sender=sender_norm[:320],

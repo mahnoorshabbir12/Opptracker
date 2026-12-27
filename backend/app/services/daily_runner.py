@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models import Action, Opportunity, Profile, RunLog
+from app.services.document_service import get_user_document_metadata
 from app.services.extractor import (
     DailyBudgetExhaustedError,
     extract_opportunity_from_text,
@@ -106,8 +107,8 @@ def normalize_programme_title(title: str) -> str:
 _STATUS_PRIORITY = {"accepted": 4, "needs_review": 3, "new": 2, "skipped": 1, "closed": 0}
 
 
-def deduplicate_opportunities(db: Session) -> int:
-    """Merge duplicate programmes sharing `(normalized_title, deadline)`.
+def deduplicate_opportunities(db: Session, *, user_id: str | None = None) -> int:
+    """Merge duplicate programmes sharing `(normalized_title, deadline)` within one user.
 
     Handles both dated duplicates and `deadline=None` duplicates (e.g. two blog
     pages for the same ETH Zurich Student Summer Research Fellowship).
@@ -115,7 +116,10 @@ def deduplicate_opportunities(db: Session) -> int:
     rows or stored `calendar_event_ids`. Returns the number of merged duplicates.
     """
     groups: dict[tuple[str, Any], list[Opportunity]] = defaultdict(list)
-    for opp in db.query(Opportunity).all():
+    opp_query = db.query(Opportunity)
+    if user_id is not None:
+        opp_query = opp_query.filter(Opportunity.user_id == user_id)
+    for opp in opp_query.all():
         norm_title = normalize_programme_title(opp.title)
         if not norm_title:
             continue
@@ -205,27 +209,55 @@ def find_active_run(db: Session, now: datetime | None = None) -> RunLog | None:
     )
 
 
-def get_daily_searches_used(db: Session, now: datetime | None = None) -> int:
-    """Sum Tavily searches used across all scheduled + manual runs for the current UTC day."""
+def get_daily_searches_used(
+    db: Session, *, user_id: str | None = None, now: datetime | None = None
+) -> int:
+    """Sum Tavily searches used today: for one user when `user_id` set, else globally."""
     ref = _as_utc(now or _utcnow())
     day_start = datetime(ref.year, ref.month, ref.day, tzinfo=timezone.utc)
-    runs = db.query(RunLog).filter(RunLog.started_at >= day_start).all()
-    return sum(int(r.searches_used or 0) for r in runs)
+    query = db.query(RunLog).filter(RunLog.started_at >= day_start)
+    if user_id is not None:
+        query = query.filter(RunLog.user_id == user_id)
+    return sum(int(r.searches_used or 0) for r in query.all())
 
 
-def get_remaining_daily_searches(db: Session, now: datetime | None = None) -> int:
-    return max(0, MAX_SEARCHES_PER_DAY - get_daily_searches_used(db, now=now))
+def per_user_search_limit(db: Session, user_id: str) -> int:
+    settings = get_settings()
+    if user_id:
+        from app.models import User
+
+        user = db.query(User).filter(User.id == user_id).first()
+        if user and user.role == "demo":
+            return settings.demo_daily_search_limit
+    return settings.per_user_daily_search_limit
 
 
-def get_manual_cooldown_seconds(db: Session, now: datetime | None = None) -> int:
+def get_remaining_daily_searches(
+    db: Session, *, user_id: str | None = None, now: datetime | None = None
+) -> int:
+    """Remaining searches bounded by both the user's and the global daily cap."""
+    settings = get_settings()
+    global_remaining = max(
+        0, settings.global_daily_search_limit - get_daily_searches_used(db, now=now)
+    )
+    if user_id is None:
+        return global_remaining
+    user_remaining = max(
+        0,
+        per_user_search_limit(db, user_id) - get_daily_searches_used(db, user_id=user_id, now=now),
+    )
+    return min(global_remaining, user_remaining)
+
+
+def get_manual_cooldown_seconds(
+    db: Session, *, user_id: str | None = None, now: datetime | None = None
+) -> int:
     """Return seconds remaining in the 1-hour cooldown for manual Search now runs."""
     ref = _as_utc(now or _utcnow())
-    last_manual = (
-        db.query(RunLog)
-        .filter(RunLog.trigger == "manual")
-        .order_by(RunLog.started_at.desc())
-        .first()
-    )
+    query = db.query(RunLog).filter(RunLog.trigger == "manual")
+    if user_id is not None:
+        query = query.filter(RunLog.user_id == user_id)
+    last_manual = query.order_by(RunLog.started_at.desc()).first()
     if last_manual is None:
         return 0
     elapsed = ref - _as_utc(last_manual.started_at)
@@ -377,9 +409,15 @@ def tavily_search(query: str, max_results: int = 5) -> list[dict[str, Any]]:
     return list(response.get("results") or [])
 
 
-def _refresh_existing_opportunities(db: Session, profile_dict: dict[str, Any]) -> None:
+def _refresh_existing_opportunities(
+    db: Session,
+    profile_dict: dict[str, Any],
+    *,
+    user_id: str,
+    uploaded_docs: list[dict[str, Any]] | None = None,
+) -> None:
     """Follow-up & Learning node: refresh scores, close expired items, apply feedback nudge."""
-    all_opps = db.query(Opportunity).all()
+    all_opps = db.query(Opportunity).filter(Opportunity.user_id == user_id).all()
     accepted_count = sum(1 for o in all_opps if o.status == "accepted")
     skipped_count = sum(1 for o in all_opps if o.status == "skipped")
     nudge = compute_learning_nudge(accepted_count, skipped_count)
@@ -393,11 +431,12 @@ def _refresh_existing_opportunities(db: Session, profile_dict: dict[str, Any]) -
             profile=profile_dict,
             current_status=opp.status,
             fit_nudge=nudge,
+            uploaded_docs=uploaded_docs,
         )
         opp.fit = evaluated["fit"]
         opp.score = evaluated["score"]
-        if evaluated["status"] == "closed":
-            opp.status = "closed"
+        if evaluated["status"] == "closed" or opp.status in {"new", "needs_review"}:
+            opp.status = evaluated["status"]
     db.commit()
 
 
@@ -405,26 +444,23 @@ def execute_daily_run(
     db: Session,
     run_id: str,
     *,
-    user_id: str | None = None,
+    user_id: str,
     search_fn=None,
     fetch_fn=None,
     extract_fn=None,
 ) -> RunLog:
-    """Execute one daily discovery run bounded by 8 searches and 20 new listings."""
+    """Execute one user-scoped discovery run bounded by per-user/global daily limits."""
     run = db.query(RunLog).filter(RunLog.id == run_id).first()
     if run is None:
         raise ValueError(f"RunLog {run_id} not found")
+    if user_id != run.user_id:
+        raise ValueError("Run does not belong to this user")
 
     active_search = search_fn or tavily_search
     active_fetch = fetch_fn or fetch_public_page
     active_extract = extract_fn or extract_opportunity_from_text
 
-    prof_query = db.query(Profile)
-    if user_id is None:
-        prof_query = prof_query.filter(Profile.user_id.is_(None))
-    else:
-        prof_query = prof_query.filter(Profile.user_id == user_id)
-    profile = prof_query.first()
+    profile = db.query(Profile).filter(Profile.user_id == user_id).first()
     if profile is None:
         profile = Profile(
             user_id=user_id,
@@ -451,12 +487,9 @@ def execute_daily_run(
         "target_countries": list(profile.target_countries or []),
         "documents_ready": list(profile.documents_ready or []),
     }
+    uploaded_docs = get_user_document_metadata(db, user_id)
 
-    opp_scope = db.query(Opportunity.url)
-    if user_id is None:
-        opp_scope = opp_scope.filter(Opportunity.user_id.is_(None))
-    else:
-        opp_scope = opp_scope.filter(Opportunity.user_id == user_id)
+    opp_scope = db.query(Opportunity.url).filter(Opportunity.user_id == user_id)
     known_urls = {row[0] for row in opp_scope.all()}
     errors: list[str] = []
     found = 0
@@ -465,12 +498,10 @@ def execute_daily_run(
     budget_exhausted = False
 
     try:
-        remaining_today = get_remaining_daily_searches(db)
+        remaining_today = get_remaining_daily_searches(db, user_id=user_id)
         allowed_searches = min(MAX_SEARCHES_PER_RUN, remaining_today)
         if allowed_searches == 0:
-            errors.append(
-                f"Daily Tavily search quota reached ({MAX_SEARCHES_PER_DAY}/{MAX_SEARCHES_PER_DAY})."
-            )
+            errors.append("Daily Tavily search quota reached for this user or globally.")
         queries = build_search_queries(profile)[:allowed_searches]
         for query in queries:
             if added >= MAX_NEW_LISTINGS_PER_RUN or budget_exhausted:
@@ -500,7 +531,7 @@ def execute_daily_run(
                     cleaned = strip_html_to_main_text(html_or_text)
                     from app.services.extractor import consume_daily_groq_tokens, estimate_tokens
 
-                    consume_daily_groq_tokens(db, estimate_tokens(cleaned) + 600)
+                    consume_daily_groq_tokens(db, estimate_tokens(cleaned) + 600, user_id=user_id)
                     extracted = active_extract(text=cleaned, url=url)
                 except DailyBudgetExhaustedError as exc:
                     errors.append(str(exc))
@@ -538,6 +569,7 @@ def execute_daily_run(
                     opportunity_terms=extracted.skills_interests or [extracted.title, extracted.type],
                     profile=profile_dict,
                     title=extracted.title,
+                    uploaded_docs=uploaded_docs,
                 )
 
                 opp = Opportunity(
@@ -559,26 +591,28 @@ def execute_daily_run(
                 run.added = added
                 db.commit()
 
-        # v2 Feature 4: Read new allowlisted forwarded emails ONLY when explicitly enabled
+        # Gmail reading is owner-only and off by default; imap_reader also enforces ownership.
         if get_settings().imap_enabled:
             try:
                 from app.services.imap_reader import process_forwarded_emails
 
-                email_res = process_forwarded_emails(db, profile_dict)
+                email_res = process_forwarded_emails(db, profile_dict, user_id=user_id)
                 added += email_res["added"]
                 found += email_res["added"]
                 errors.extend(email_res["errors"])
             except Exception as exc:
                 errors.append(f"IMAP reader error: {exc}")
 
-        deduplicate_opportunities(db)
-        _refresh_existing_opportunities(db, profile_dict)
+        deduplicate_opportunities(db, user_id=user_id)
+        _refresh_existing_opportunities(
+            db, profile_dict, user_id=user_id, uploaded_docs=uploaded_docs
+        )
 
-        # v2 Feature 2: Send due email reminders (accepted + approved, idempotent)
+        # v2 Feature 2: Send due email reminders (per-user, accepted + approved, idempotent)
         try:
             from app.services.email_service import send_due_email_reminders
 
-            rem_res = send_due_email_reminders(db)
+            rem_res = send_due_email_reminders(db, user_id=user_id)
             errors.extend(rem_res["errors"])
         except Exception as exc:
             errors.append(f"Email reminder error: {exc}")

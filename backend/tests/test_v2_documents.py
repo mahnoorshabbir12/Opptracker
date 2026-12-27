@@ -10,10 +10,15 @@ from app.services.document_service import (
     evaluate_documents_readiness,
     validate_pdf_upload,
 )
+from app.models import Document, Opportunity
+from app.services.pipeline import evaluate_opportunity
 
 
-def _login(client) -> None:
-    assert client.post("/api/login", json={"password": "test-secret-pass"}).status_code == 200
+def _login(client, db_session) -> None:
+    from tests.helpers import OWNER_EMAIL, OWNER_PASSWORD, login, make_owner
+
+    make_owner(db_session)
+    login(client, OWNER_EMAIL, OWNER_PASSWORD)
 
 
 def _make_blank_pdf_bytes() -> bytes:
@@ -57,8 +62,8 @@ def test_corrupt_and_password_protected_pdfs_flagged_unreadable():
     assert "password" in (enc_err or "").lower()
 
 
-def test_upload_rejects_non_pdf_and_over_2mb(client):
-    _login(client)
+def test_upload_rejects_non_pdf_and_over_2mb(client, db_session):
+    _login(client, db_session)
 
     bad_ext = client.post(
         "/api/documents",
@@ -83,8 +88,8 @@ def test_upload_rejects_non_pdf_and_over_2mb(client):
     assert too_big.status_code == 413
 
 
-def test_document_upload_replace_download_delete_flow(client):
-    _login(client)
+def test_document_upload_replace_download_delete_flow(client, db_session):
+    _login(client, db_session)
     pdf_bytes = _make_blank_pdf_bytes()
 
     created = client.post(
@@ -137,3 +142,58 @@ def test_readiness_flags_missing_unreadable_and_expired_reference_letter():
     assert res["unreadable"] == ["Transcript"]
     assert res["expired"] == ["Reference Letter"]
     assert res["needs_review"] is True
+
+
+def test_pipeline_uses_uploaded_documents_instead_of_legacy_profile_checklist():
+    result = evaluate_opportunity(
+        deadline=date(2027, 1, 31),
+        eligibility_rules={},
+        required_docs=["CV"],
+        opportunity_terms=["research"],
+        profile={"documents_ready": ["CV"], "skills": [], "interests": []},
+        uploaded_docs=[],
+        today=date(2026, 12, 25),
+    )
+    assert result["missing_docs"] == ["CV"]
+    assert result["score"] < 80
+
+
+def test_opportunity_route_flags_expired_uploaded_document(client, db_session):
+    from app.bootstrap import get_or_create_profile
+    from tests.helpers import OWNER_EMAIL, OWNER_PASSWORD, login, make_owner
+
+    owner = make_owner(db_session)
+    profile = get_or_create_profile(db_session, owner.id)
+    profile.documents_ready = ["reference letter"]  # legacy value must not satisfy readiness
+    opportunity = Opportunity(
+        user_id=owner.id,
+        url="https://example.edu/fellowship",
+        title="Research Fellowship",
+        type="research",
+        deadline=date.today() + timedelta(days=30),
+        eligibility={"notes": "Reference letter must not be older than 12 months."},
+        required_docs=["Reference Letter"],
+        fit=0.5,
+        score=60,
+        status="new",
+    )
+    db_session.add(opportunity)
+    db_session.add(
+        Document(
+            user_id=owner.id,
+            doc_type="reference letter",
+            filename="reference.pdf",
+            content_type="application/pdf",
+            size_bytes=8,
+            content=b"%PDF-1.4",
+            issued_date=date.today() - timedelta(days=400),
+            is_readable=True,
+        )
+    )
+    db_session.commit()
+    login(client, OWNER_EMAIL, OWNER_PASSWORD)
+
+    result = client.get("/api/opportunities").json()["data"]["items"][0]
+    assert result["expired_docs"] == ["Reference Letter"]
+    assert result["missing_docs"] == ["Reference Letter"]
+    assert result["status"] == "needs_review"

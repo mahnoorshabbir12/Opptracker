@@ -15,9 +15,11 @@ from app.services.extractor import (
 from app.services.url_guard import UnsafeURLError, validate_public_url
 
 
-def _login(client) -> None:
-    res = client.post("/api/login", json={"password": "test-secret-pass"})
-    assert res.status_code == 200
+def _login(client, db_session) -> None:
+    from tests.helpers import OWNER_EMAIL, OWNER_PASSWORD, login, make_owner
+
+    make_owner(db_session)
+    login(client, OWNER_EMAIL, OWNER_PASSWORD)
 
 
 def test_profile_requires_auth(client):
@@ -25,8 +27,8 @@ def test_profile_requires_auth(client):
     assert client.put("/api/profile", json={"degree": "BS CS"}).status_code == 401
 
 
-def test_profile_get_and_put_roundtrip(client):
-    _login(client)
+def test_profile_get_and_put_roundtrip(client, db_session):
+    _login(client, db_session)
 
     initial = client.get("/api/profile")
     assert initial.status_code == 200
@@ -142,8 +144,8 @@ def test_extract_opportunity_from_text_validates_pydantic_schema():
     assert extracted.eligibility.min_cgpa == 3.0
 
 
-def test_post_opportunity_pasted_text_and_duplicate_skip(client, monkeypatch):
-    _login(client)
+def test_post_opportunity_pasted_text_and_duplicate_skip(client, db_session, monkeypatch):
+    _login(client, db_session)
 
     def fake_extract(text, url, llm_caller=None, limiter=None):
         from app.schemas import ExtractedOpportunity

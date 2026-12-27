@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r backend/requirements.txt && cd frontend && npm ci && npm run build
-    startCommand: alembic -c backend/alembic.ini upgrade head && uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    startCommand: alembic -c backend/alembic.ini upgrade head && cd backend && python -m app.cli bootstrap && cd .. && uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
@@ -25,9 +25,37 @@ services:
         sync: false
       - key: CALENDAR_ID
         sync: false
-      - key: APP_PASSWORD
+      - key: OWNER_EMAIL
+        sync: false
+      - key: OWNER_PASSWORD
+        sync: false
+      - key: DEMO_EMAIL
+        value: demo@opptracker.app
+      - key: DEMO_PASSWORD
         sync: false
       - key: SESSION_SECRET
         sync: false
       - key: CRON_SECRET
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM
+        value: onboarding@resend.dev
+      - key: ALERT_EMAIL
+        sync: false
+      - key: RESEND_DOMAIN_VERIFIED
+        value: "false"
+      - key: IMAP_ENABLED
+        value: "false"
+      - key: IMAP_HOST
+        value: imap.gmail.com
+      - key: IMAP_PORT
+        value: "993"
+      - key: IMAP_EMAIL
+        sync: false
+      - key: IMAP_APP_PASSWORD
+        sync: false
+      - key: IMAP_FOLDER
+        value: INBOX
+      - key: IMAP_ALLOWED_SENDERS
         sync: false

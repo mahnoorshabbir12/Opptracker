@@ -2,6 +2,7 @@ export interface AuthUser {
   id: string;
   email: string;
   name: string;
+  role: "owner" | "user" | "demo";
 }
 
 export interface Profile {
@@ -14,6 +15,11 @@ export interface Profile {
   interests: string[];
   target_countries: string[];
   documents_ready: string[];
+  calendar_id: string | null;
+  email_verified: boolean;
+  is_owner: boolean;
+  can_enable_reminders: boolean;
+  reminders_disabled_reason: string | null;
   email_reminders_enabled: boolean;
   reminder_email: string | null;
   updated_at?: string | null;
@@ -24,6 +30,8 @@ export interface SearchRunStatus {
   cooldown_seconds: number;
   daily_searches_used: number;
   daily_searches_limit: number;
+  global_daily_searches_used: number;
+  global_daily_searches_limit: number;
   run: {
     id: string;
     trigger: string;
@@ -59,6 +67,8 @@ export interface Opportunity {
   eligibility: Record<string, unknown>;
   required_docs: string[];
   missing_docs: string[];
+  unreadable_docs: string[];
+  expired_docs: string[];
   fit: number | null;
   score: number | null;
   urgency: string | null;
@@ -84,6 +94,15 @@ export interface ActionItem {
   thread_id?: string | null;
   calendar_event_ids: string[];
   updated_at?: string | null;
+}
+
+export interface AdminAccount {
+  id: string;
+  email: string;
+  name: string;
+  role: "owner" | "user" | "demo";
+  is_active: boolean;
+  calendar_id: string | null;
 }
 
 async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -113,20 +132,15 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
 
 export const api = {
   authStatus: () => apiRequest<{ authenticated: boolean; user?: AuthUser | null }>("/api/auth-status"),
-  signup: (payload: { name: string; email: string; password: string }) =>
-    apiRequest<{ authenticated: boolean; user: AuthUser }>("/api/signup", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  login: (password: string, email?: string) =>
+  login: (email: string, password: string) =>
     apiRequest<{ authenticated: boolean; user?: AuthUser }>("/api/login", {
       method: "POST",
-      body: JSON.stringify(email ? { email, password } : { password }),
+      body: JSON.stringify({ email, password }),
     }),
   logout: () => apiRequest<{ authenticated: boolean }>("/api/logout", { method: "POST" }),
 
   getProfile: () => apiRequest<Profile>("/api/profile"),
-  updateProfile: (payload: Omit<Profile, "id" | "updated_at">) =>
+  updateProfile: (payload: Omit<Profile, "id" | "updated_at" | "is_owner" | "email_verified" | "can_enable_reminders" | "reminders_disabled_reason">) =>
     apiRequest<Profile>("/api/profile", {
       method: "PUT",
       body: JSON.stringify(payload),
@@ -184,8 +198,49 @@ export const api = {
     const json = (await res.json()) as { data: DocumentItem };
     return json.data;
   },
+  replaceDocument: async (id: string, file: File): Promise<DocumentItem> => {
+    const formData = new FormData();
+    formData.append("file", file);
+    const res = await fetch(`/api/documents/${id}`, {
+      method: "PUT",
+      credentials: "include",
+      body: formData,
+    });
+    if (!res.ok) {
+      let message = `Replace failed (${res.status})`;
+      try {
+        const body = (await res.json()) as { detail?: string };
+        message = body.detail || message;
+      } catch {
+        // keep default message
+      }
+      throw new Error(message);
+    }
+    const json = (await res.json()) as { data: DocumentItem };
+    return json.data;
+  },
   deleteDocument: (id: string) =>
     apiRequest<{ deleted: boolean; id: string }>(`/api/documents/${id}`, {
       method: "DELETE",
     }),
+
+  listAccounts: () => apiRequest<{ items: AdminAccount[] }>("/api/admin/accounts"),
+  createAccount: (payload: {
+    email: string;
+    name?: string;
+    password: string;
+    calendar_id?: string | null;
+  }) =>
+    apiRequest<AdminAccount>("/api/admin/accounts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  assignCalendar: (userId: string, calendarId: string | null) =>
+    apiRequest<{ user_id: string; calendar_id: string | null }>(
+      `/api/admin/accounts/${userId}/calendar`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ calendar_id: calendarId }),
+      }
+    ),
 };

@@ -5,6 +5,8 @@ from datetime import date
 import re
 from typing import Any
 
+from app.services.document_service import evaluate_documents_readiness
+
 
 @dataclass(frozen=True)
 class EligibilityResult:
@@ -312,6 +314,7 @@ def decide_urgency_and_status(
     missing_docs: list[str],
     eligibility: EligibilityResult,
     current_status: str | None = None,
+    readiness_needs_review: bool = False,
 ) -> tuple[str, str]:
     """Return `(urgency, status)`.
 
@@ -330,7 +333,7 @@ def decide_urgency_and_status(
 
     if not eligibility.eligible:
         return "closed", "closed"
-    if eligibility.needs_review or days_left is None:
+    if eligibility.needs_review or readiness_needs_review or days_left is None:
         return urgency, "needs_review"
     return urgency, "new"
 
@@ -347,6 +350,7 @@ def evaluate_opportunity(
     today: date | None = None,
     vague_llm_checker=None,
     title: str = "",
+    uploaded_docs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run Eligibility → Readiness → Scoring → Decision deterministically."""
     days_left = compute_days_left(deadline, today=today)
@@ -356,7 +360,25 @@ def evaluate_opportunity(
         vague_llm_checker=vague_llm_checker,
         title=title,
     )
-    missing_docs = check_readiness(required_docs, list(profile.get("documents_ready") or []))
+    if uploaded_docs is None:
+        readiness = {
+            "missing": check_readiness(required_docs, list(profile.get("documents_ready") or [])),
+            "unreadable": [],
+            "expired": [],
+            "needs_review": False,
+        }
+    else:
+        readiness = evaluate_documents_readiness(
+            required_docs,
+            uploaded_docs,
+            eligibility_notes=str(eligibility_rules.get("notes") or ""),
+            today=today,
+        )
+    missing_docs = list(dict.fromkeys([
+        *readiness["missing"],
+        *readiness["unreadable"],
+        *readiness["expired"],
+    ]))
     fit = compute_fit(
         opportunity_terms=opportunity_terms,
         profile_skills=list(profile.get("skills") or []),
@@ -374,11 +396,14 @@ def evaluate_opportunity(
         missing_docs=missing_docs,
         eligibility=eligibility,
         current_status=current_status,
+        readiness_needs_review=bool(readiness["needs_review"]),
     )
     return {
         "days_left": days_left,
         "eligibility_result": eligibility,
         "missing_docs": missing_docs,
+        "unreadable_docs": readiness["unreadable"],
+        "expired_docs": readiness["expired"],
         "fit": fit,
         "score": score,
         "urgency": urgency,

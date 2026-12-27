@@ -1,10 +1,19 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { ActionItem, AuthUser, DocumentItem, Opportunity, Profile, SearchRunStatus, api } from "./api";
+import {
+  ActionItem,
+  AdminAccount,
+  AuthUser,
+  DocumentItem,
+  Opportunity,
+  Profile,
+  SearchRunStatus,
+  api,
+} from "./api";
 import LandingPage from "./LandingPage";
 
 type AuthState = "loading" | "unauthenticated" | "authenticated";
-type AuthView = "landing" | "login" | "signup";
-type Tab = "shortlist" | "approvals" | "add" | "profile";
+type AuthView = "landing" | "login";
+type Tab = "shortlist" | "approvals" | "add" | "profile" | "accounts";
 
 function csvToList(value: string): string[] {
   return value
@@ -77,10 +86,6 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [loginEmail, setLoginEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [signupName, setSignupName] = useState("");
-  const [signupEmail, setSignupEmail] = useState("");
-  const [signupPassword, setSignupPassword] = useState("");
-  const [signupConfirm, setSignupConfirm] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -104,9 +109,9 @@ export default function App() {
   const [skillsText, setSkillsText] = useState("");
   const [interestsText, setInterestsText] = useState("");
   const [countriesText, setCountriesText] = useState("");
-  const [docsText, setDocsText] = useState("");
   const [emailRemindersEnabled, setEmailRemindersEnabled] = useState(false);
   const [reminderEmail, setReminderEmail] = useState("");
+  const [ownerCalendarId, setOwnerCalendarId] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
 
   // v2: Search now state
@@ -135,6 +140,16 @@ export default function App() {
   // Approval note draft state
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [showClosed, setShowClosed] = useState(false);
+
+  // Owner-only account management
+  const [adminAccounts, setAdminAccounts] = useState<AdminAccount[]>([]);
+  const [adminError, setAdminError] = useState<string | null>(null);
+  const [newAccountEmail, setNewAccountEmail] = useState("");
+  const [newAccountName, setNewAccountName] = useState("");
+  const [newAccountPassword, setNewAccountPassword] = useState("");
+  const [newAccountCalendar, setNewAccountCalendar] = useState("");
+  const [creatingAccount, setCreatingAccount] = useState(false);
+  const [calendarDrafts, setCalendarDrafts] = useState<Record<string, string>>({});
 
   const flash = (kind: "ok" | "err", text: string) => {
     setBanner({ kind, text });
@@ -188,9 +203,19 @@ export default function App() {
       setSkillsText(profData.skills.join(", "));
       setInterestsText(profData.interests.join(", "));
       setCountriesText(profData.target_countries.join(", "));
-      setDocsText(profData.documents_ready.join(", "));
       setEmailRemindersEnabled(Boolean(profData.email_reminders_enabled));
       setReminderEmail(profData.reminder_email ?? "");
+      setOwnerCalendarId(profData.calendar_id ?? "");
+      if (profData.is_owner) {
+        api.listAccounts()
+          .then((result) => {
+            setAdminAccounts(result.items);
+            setAdminError(null);
+          })
+          .catch((err) => setAdminError(err instanceof Error ? err.message : "Could not load accounts."));
+      } else {
+        setAdminAccounts([]);
+      }
     } else {
       flash(
         "err",
@@ -237,9 +262,11 @@ export default function App() {
     setDataLoading(false);
   }, []);
 
-  // Poll live Search now progress every 3s while a run is active.
+  // Poll active runs frequently and re-check cooldowns so the button unlocks without reload.
   useEffect(() => {
-    if (authState !== "authenticated" || searchStatus?.status !== "running") {
+    const isRunning = searchStatus?.status === "running";
+    const onCooldown = (searchStatus?.cooldown_seconds ?? 0) > 0;
+    if (authState !== "authenticated" || (!isRunning && !onCooldown)) {
       return;
     }
 
@@ -251,7 +278,7 @@ export default function App() {
         setSearchStatus(st);
         setStatusError(null);
         const addedNow = st.run?.added ?? 0;
-        if (addedNow !== lastKnownAdded || st.status !== "running") {
+        if (isRunning && (addedNow !== lastKnownAdded || st.status !== "running")) {
           setLastKnownAdded(addedNow);
           await refreshOpportunities();
         }
@@ -270,13 +297,13 @@ export default function App() {
           );
         }
       }
-    }, 3000);
+    }, isRunning ? 3000 : 10000);
 
     return () => {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [authState, searchStatus?.status, lastKnownAdded, refreshOpportunities]);
+  }, [authState, searchStatus?.status, searchStatus?.cooldown_seconds, lastKnownAdded, refreshOpportunities]);
 
   useEffect(() => {
     api
@@ -303,47 +330,25 @@ export default function App() {
   }, [opportunities]);
 
   const pendingApprovals = actions.filter((a) => a.state === "pending").length;
+  const availableTabs: [Tab, string][] = [
+    ["shortlist", "Shortlist"],
+    ["approvals", `Approvals${pendingApprovals ? ` (${pendingApprovals})` : ""}`],
+    ["add", "Add listing"],
+    ["profile", "Profile"],
+  ];
+  if (currentUser?.role === "owner") availableTabs.push(["accounts", "Accounts"]);
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setLoginError(null);
     setSubmitting(true);
     try {
-      const res = await api.login(password, loginEmail.trim() || undefined);
+      const res = await api.login(loginEmail.trim(), password);
       setCurrentUser(res.user ?? null);
       setPassword("");
       setAuthState("authenticated");
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : "Invalid email or password");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleSignup(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setLoginError(null);
-    if (signupPassword.length < 8) {
-      setLoginError("Password must be at least 8 characters.");
-      return;
-    }
-    if (signupPassword !== signupConfirm) {
-      setLoginError("Passwords do not match.");
-      return;
-    }
-    setSubmitting(true);
-    try {
-      const res = await api.signup({
-        name: signupName.trim(),
-        email: signupEmail.trim(),
-        password: signupPassword,
-      });
-      setCurrentUser(res.user);
-      setSignupPassword("");
-      setSignupConfirm("");
-      setAuthState("authenticated");
-    } catch (err) {
-      setLoginError(err instanceof Error ? err.message : "Could not create account");
     } finally {
       setSubmitting(false);
     }
@@ -423,7 +428,8 @@ export default function App() {
         skills: csvToList(skillsText),
         interests: csvToList(interestsText),
         target_countries: csvToList(countriesText),
-        documents_ready: csvToList(docsText),
+        documents_ready: [],
+        calendar_id: profile?.is_owner ? ownerCalendarId.trim() || null : profile?.calendar_id ?? null,
         email_reminders_enabled: emailRemindersEnabled,
         reminder_email: reminderEmail.trim() || null,
       });
@@ -450,6 +456,44 @@ export default function App() {
     }
   }
 
+  async function handleCreateAccount(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setCreatingAccount(true);
+    setAdminError(null);
+    try {
+      const created = await api.createAccount({
+        email: newAccountEmail.trim(),
+        name: newAccountName.trim(),
+        password: newAccountPassword,
+        calendar_id: newAccountCalendar.trim() || null,
+      });
+      setAdminAccounts((accounts) => [...accounts, created]);
+      setNewAccountEmail("");
+      setNewAccountName("");
+      setNewAccountPassword("");
+      setNewAccountCalendar("");
+      flash("ok", `Account created for ${created.email}.`);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Could not create account.");
+    } finally {
+      setCreatingAccount(false);
+    }
+  }
+
+  async function handleAssignCalendar(userId: string) {
+    const calendarId = (calendarDrafts[userId] ?? "").trim() || null;
+    setAdminError(null);
+    try {
+      await api.assignCalendar(userId, calendarId);
+      setAdminAccounts((accounts) => accounts.map((account) =>
+        account.id === userId ? { ...account, calendar_id: calendarId } : account
+      ));
+      flash("ok", "Calendar assignment saved.");
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Could not assign calendar.");
+    }
+  }
+
   async function handleUploadDocument(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!docFile) {
@@ -464,6 +508,7 @@ export default function App() {
       if (docIssuedDate) fd.append("issued_date", docIssuedDate);
       const uploaded = await api.uploadDocument(fd);
       setDocuments((prev) => [uploaded, ...prev]);
+      await refreshOpportunities();
       setDocFile(null);
       setDocIssuedDate("");
       flash(
@@ -483,9 +528,26 @@ export default function App() {
     try {
       await api.deleteDocument(id);
       setDocuments((prev) => prev.filter((d) => d.id !== id));
+      await refreshOpportunities();
       flash("ok", "Document deleted.");
     } catch (err) {
       flash("err", err instanceof Error ? err.message : "Delete failed");
+    }
+  }
+
+  async function handleReplaceDocument(id: string, file: File) {
+    setUploadingDoc(true);
+    try {
+      const replaced = await api.replaceDocument(id, file);
+      setDocuments((prev) => prev.map((doc) => (doc.id === id ? replaced : doc)));
+      await refreshOpportunities();
+      flash(replaced.is_readable ? "ok" : "err", replaced.is_readable
+        ? `Replaced ${replaced.filename}.`
+        : `Replaced with warning: ${replaced.read_error || "unreadable PDF"}`);
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : "Replace failed");
+    } finally {
+      setUploadingDoc(false);
     }
   }
 
@@ -514,6 +576,7 @@ export default function App() {
           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-orange-500" />
           Checking session…
         </div>
+
       </main>
     );
   }
@@ -526,135 +589,7 @@ export default function App() {
             setLoginError(null);
             setAuthView("login");
           }}
-          onSignup={() => {
-            setLoginError(null);
-            setAuthView("signup");
-          }}
         />
-      );
-    }
-
-    if (authView === "signup") {
-      return (
-        <main className="flex min-h-screen items-center justify-center bg-gradient-to-br from-orange-100/70 via-[#fffaf5] to-white px-4 py-10">
-          <section className="w-full max-w-sm overflow-hidden rounded-2xl border border-orange-100 bg-white shadow-lg shadow-orange-950/[0.06]">
-            <div className="h-1.5 bg-gradient-to-r from-orange-400 via-orange-500 to-orange-600" />
-            <div className="p-6 sm:p-8">
-              <div className="mb-5 flex items-center gap-3">
-                <BrandMark />
-                <div>
-                  <p className="text-xs font-bold uppercase tracking-widest text-orange-600">
-                    OppTracker
-                  </p>
-                  <h1 className="text-2xl font-bold tracking-tight text-stone-900">Sign up</h1>
-                </div>
-              </div>
-              <p className="mb-5 text-sm text-stone-500">
-                Create your personal account with an isolated shortlist, profile, and document vault.
-              </p>
-              <form onSubmit={handleSignup} className="space-y-3.5">
-                <div>
-                  <label htmlFor="signup-name" className="mb-1 block text-sm font-medium text-stone-700">
-                    Full name
-                  </label>
-                  <input
-                    id="signup-name"
-                    type="text"
-                    required
-                    value={signupName}
-                    onChange={(e) => setSignupName(e.target.value)}
-                    className={inputClass}
-                    placeholder="Your name"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="signup-email" className="mb-1 block text-sm font-medium text-stone-700">
-                    Email
-                  </label>
-                  <input
-                    id="signup-email"
-                    type="email"
-                    autoComplete="email"
-                    required
-                    value={signupEmail}
-                    onChange={(e) => setSignupEmail(e.target.value)}
-                    className={inputClass}
-                    placeholder="you@example.com"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="signup-password" className="mb-1 block text-sm font-medium text-stone-700">
-                    Password (min 8 characters)
-                  </label>
-                  <input
-                    id="signup-password"
-                    type="password"
-                    autoComplete="new-password"
-                    required
-                    minLength={8}
-                    value={signupPassword}
-                    onChange={(e) => setSignupPassword(e.target.value)}
-                    className={inputClass}
-                    placeholder="Create a strong password"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="signup-confirm" className="mb-1 block text-sm font-medium text-stone-700">
-                    Confirm password
-                  </label>
-                  <input
-                    id="signup-confirm"
-                    type="password"
-                    autoComplete="new-password"
-                    required
-                    minLength={8}
-                    value={signupConfirm}
-                    onChange={(e) => setSignupConfirm(e.target.value)}
-                    className={inputClass}
-                    placeholder="Repeat password"
-                  />
-                </div>
-                {loginError && (
-                  <p
-                    role="alert"
-                    className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
-                  >
-                    {loginError}
-                  </p>
-                )}
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="w-full rounded-xl bg-gradient-to-r from-orange-500 to-orange-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-orange-200 transition hover:from-orange-600 hover:to-orange-700 disabled:opacity-60"
-                >
-                  {submitting ? "Creating account…" : "Create account"}
-                </button>
-              </form>
-              <div className="mt-5 flex items-center justify-between text-xs text-stone-500">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginError(null);
-                    setAuthView("landing");
-                  }}
-                  className="hover:text-stone-800"
-                >
-                  ← Back
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginError(null);
-                    setAuthView("login");
-                  }}
-                  className="font-semibold text-orange-700 hover:underline"
-                >
-                  Already have an account? Log in
-                </button>
-              </div>
-            </div>
-          </section>
-        </main>
       );
     }
 
@@ -673,18 +608,18 @@ export default function App() {
               </div>
             </div>
             <p className="mb-5 text-sm leading-relaxed text-stone-500">
-              Sign in with your account email and password (or leave email blank for the owner
-              workspace password).
+              Sign in with the email and password provided by your workspace owner.
             </p>
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
                 <label htmlFor="login-email" className="mb-1.5 block text-sm font-medium text-stone-700">
-                  Email <span className="text-xs font-normal text-stone-400">(optional for owner)</span>
+                  Email
                 </label>
                 <input
                   id="login-email"
                   type="email"
                   autoComplete="email"
+                  required
                   value={loginEmail}
                   onChange={(e) => setLoginEmail(e.target.value)}
                   className={inputClass}
@@ -733,16 +668,7 @@ export default function App() {
               >
                 ← Back
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setLoginError(null);
-                  setAuthView("signup");
-                }}
-                className="font-semibold text-orange-700 hover:underline"
-              >
-                New here? Sign up
-              </button>
+              <span>Accounts are provided by the workspace owner.</span>
             </div>
           </div>
         </section>
@@ -792,10 +718,18 @@ export default function App() {
             Deadline: <span className="font-medium text-stone-700">{opp.deadline ?? "Not specified"}</span>
             {opp.missing_docs.length > 0 && (
               <span className="ml-2 font-medium text-orange-700">
-                · Missing: {opp.missing_docs.join(", ")}
+                · Documents to prepare: {opp.missing_docs.join(", ")}
               </span>
             )}
           </p>
+          {(opp.unreadable_docs.length > 0 || opp.expired_docs.length > 0) && (
+            <p className="mt-1 text-xs font-medium text-red-700">
+              {[
+                opp.unreadable_docs.length > 0 && `Unreadable: ${opp.unreadable_docs.join(", ")}`,
+                opp.expired_docs.length > 0 && `Expired: ${opp.expired_docs.join(", ")}`,
+              ].filter(Boolean).join(" · ")}
+            </p>
+          )}
 
           {editingDeadlineId === opp.id && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -914,14 +848,7 @@ export default function App() {
           </div>
         </div>
         <nav className="mx-auto flex max-w-5xl gap-1.5 overflow-x-auto px-4 pb-2.5 sm:px-6">
-          {(
-            [
-              ["shortlist", "Shortlist"],
-              ["approvals", `Approvals${pendingApprovals ? ` (${pendingApprovals})` : ""}`],
-              ["add", "Add listing"],
-              ["profile", "Profile"],
-            ] as [Tab, string][]
-          ).map(([id, label]) => (
+          {availableTabs.map(([id, label]) => (
             <button
               key={id}
               type="button"
@@ -1343,17 +1270,6 @@ export default function App() {
                     className={inputClass}
                   />
                 </div>
-                <div className="sm:col-span-2">
-                  <label className="mb-1.5 block text-sm font-medium text-stone-700">
-                    Documents ready (legacy checklist, comma-separated)
-                  </label>
-                  <input
-                    value={docsText}
-                    onChange={(e) => setDocsText(e.target.value)}
-                    placeholder="CV, Transcript, Passport"
-                    className={inputClass}
-                  />
-                </div>
                 <div className="sm:col-span-2 space-y-3 rounded-xl border border-orange-200/80 bg-orange-50/50 p-4">
                   <label className="flex items-center gap-2.5 text-sm font-medium text-stone-800">
                     <input
@@ -1460,6 +1376,20 @@ export default function App() {
                           )}
                         </div>
                         <div className="flex gap-3">
+                          <label className="cursor-pointer font-semibold text-orange-700 hover:underline">
+                            Replace
+                            <input
+                              type="file"
+                              accept="application/pdf,.pdf"
+                              className="sr-only"
+                              disabled={uploadingDoc}
+                              onChange={(event) => {
+                                const file = event.target.files?.[0];
+                                if (file) void handleReplaceDocument(doc.id, file);
+                                event.currentTarget.value = "";
+                              }}
+                            />
+                          </label>
                           <a
                             href={`/api/documents/${doc.id}/download`}
                             className="font-semibold text-orange-700 hover:underline"
@@ -1479,6 +1409,57 @@ export default function App() {
                   )}
                 </ul>
               </div>
+            </div>
+          </section>
+        )}
+        {tab === "accounts" && profile?.is_owner && (
+          <section className="space-y-5">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-widest text-orange-600">Workspace owner</p>
+              <h1 className="mt-1 text-2xl font-bold tracking-tight text-stone-900">Accounts</h1>
+              <p className="mt-1 text-sm text-stone-600">Provision student access and assign each account its own Google Calendar.</p>
+            </div>
+            <form onSubmit={handleCreateAccount} className="grid gap-3 rounded-2xl border border-orange-100 bg-white p-5 shadow-sm sm:grid-cols-2">
+              <label className="space-y-1 text-sm font-medium text-stone-700">Student email
+                <input type="email" required value={newAccountEmail} onChange={(event) => setNewAccountEmail(event.target.value)} className={inputClass} autoComplete="off" />
+              </label>
+              <label className="space-y-1 text-sm font-medium text-stone-700">Name
+                <input value={newAccountName} onChange={(event) => setNewAccountName(event.target.value)} className={inputClass} autoComplete="off" />
+              </label>
+              <label className="space-y-1 text-sm font-medium text-stone-700">Temporary password
+                <input type="password" required minLength={8} value={newAccountPassword} onChange={(event) => setNewAccountPassword(event.target.value)} className={inputClass} autoComplete="new-password" />
+              </label>
+              <label className="space-y-1 text-sm font-medium text-stone-700">Calendar ID (optional)
+                <input value={newAccountCalendar} onChange={(event) => setNewAccountCalendar(event.target.value)} className={inputClass} placeholder="student-calendar@group.calendar.google.com" />
+              </label>
+              <p className="text-xs text-stone-500 sm:col-span-2">Share the temporary password privately. Calendar IDs must be unique and shared with the Google service account.</p>
+              {adminError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 sm:col-span-2">{adminError}</p>}
+              <button type="submit" disabled={creatingAccount} className="w-fit rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-orange-700 disabled:opacity-60">
+                {creatingAccount ? "Creating…" : "Create student account"}
+              </button>
+            </form>
+            <div className="overflow-hidden rounded-2xl border border-orange-100 bg-white">
+              <div className="border-b border-orange-100 px-5 py-4"><h2 className="font-semibold text-stone-900">Workspace members</h2></div>
+              {adminError && adminAccounts.length === 0 ? (
+                <p role="alert" className="px-5 py-4 text-sm text-red-700">{adminError}</p>
+              ) : adminAccounts.length === 0 ? (
+                <p className="px-5 py-4 text-sm text-stone-500">No accounts found.</p>
+              ) : (
+                <ul className="divide-y divide-orange-100">
+                  {adminAccounts.map((account) => (
+                    <li key={account.id} className="grid gap-3 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_minmax(18rem,1fr)_auto] sm:items-center">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-stone-900">{account.name || account.email}</p>
+                        <p className="truncate text-xs text-stone-500">{account.email} · {account.role}{account.is_active ? " · active" : " · disabled"}</p>
+                      </div>
+                      <label className="space-y-1 text-xs font-medium text-stone-600">Calendar ID
+                        <input value={calendarDrafts[account.id] ?? account.calendar_id ?? ""} onChange={(event) => setCalendarDrafts((drafts) => ({ ...drafts, [account.id]: event.target.value }))} className={inputClass} placeholder="Not assigned" />
+                      </label>
+                      <button type="button" onClick={() => void handleAssignCalendar(account.id)} className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs font-semibold text-orange-800 hover:bg-orange-100">Save calendar</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           </section>
         )}

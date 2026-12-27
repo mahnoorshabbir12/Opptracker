@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
-from app.routes import actions, auth, documents, health, internal, opportunities, profile, search_now
+from app.routes import actions, admin, auth, documents, health, internal, opportunities, profile, search_now
 
 FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
@@ -22,6 +22,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(admin.router)
     app.include_router(profile.router)
     app.include_router(opportunities.router)
     app.include_router(actions.router)

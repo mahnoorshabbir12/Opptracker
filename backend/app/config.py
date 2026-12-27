@@ -42,7 +42,10 @@ class Settings(BaseSettings):
     calendar_id: str = ""
 
     # Auth & cron secrets
-    app_password: str = "change-me-in-env"
+    owner_email: str = ""
+    owner_password: str = ""
+    demo_email: str = "demo@opptracker.app"
+    demo_password: str = ""
     session_secret: str = "change-me-to-a-long-random-secret"
     cron_secret: str = "change-me-to-another-long-random-secret"
 
@@ -58,6 +61,9 @@ class Settings(BaseSettings):
     resend_api_key: str = ""
     resend_from: str = "onboarding@resend.dev"
     alert_email: str = ""
+    # Only set true after verifying a custom sending domain in Resend. While using
+    # onboarding@resend.dev, Resend delivers strictly to the owner's account email.
+    resend_domain_verified: bool = False
 
     # v2: Gmail IMAP reading (dedicated forwarded-only inbox)
     # Disabled by default; MUST be explicitly turned on with IMAP_ENABLED=true.
@@ -68,6 +74,14 @@ class Settings(BaseSettings):
     imap_app_password: str = ""
     imap_folder: str = "INBOX"
     imap_allowed_senders: str = ""
+
+    # Multi-user daily budgets (persisted in DB; global cap always applies too)
+    per_user_daily_search_limit: int = 8
+    global_daily_search_limit: int = 16
+    demo_daily_search_limit: int = 2
+    per_user_daily_groq_tokens: int = 50_000
+    demo_daily_groq_tokens: int = 5_000
+    global_daily_groq_tokens: int = 200_000
 
     @property
     def allowed_imap_senders(self) -> set[str]:
@@ -87,6 +101,19 @@ class Settings(BaseSettings):
         # just because ENVIRONMENT is unset or left at its default.
         return self.is_render or self.environment.strip().lower() in {"prod", "production"}
 
+    @property
+    def normalized_owner_email(self) -> str:
+        return (self.owner_email or self.alert_email).strip().lower()
+
+    @property
+    def can_send_non_owner_reminders(self) -> bool:
+        """Resend's test sender only reaches the owner; require a verified domain for others."""
+        return (
+            self.resend_domain_verified
+            and bool(self.resend_from.strip())
+            and self.resend_from.strip().lower() != "onboarding@resend.dev"
+        )
+
     def validate_for_startup(self) -> None:
         """Fail fast at startup if required production secrets are missing or placeholders."""
         if not self.is_production:
@@ -94,7 +121,8 @@ class Settings(BaseSettings):
 
         invalid: list[str] = []
         for env_name, value in (
-            ("APP_PASSWORD", self.app_password),
+            ("OWNER_EMAIL", self.owner_email),
+            ("OWNER_PASSWORD", self.owner_password),
             ("SESSION_SECRET", self.session_secret),
             ("CRON_SECRET", self.cron_secret),
         ):

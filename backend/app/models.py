@@ -35,11 +35,19 @@ def _uuid_str() -> str:
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("role IN ('owner', 'user', 'demo')", name="ck_users_role"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
     email: Mapped[str] = mapped_column(String(320), nullable=False, unique=True, index=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False, default="user", server_default="user")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    session_valid_from: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now, server_default=func.now()
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now, server_default=func.now()
     )
@@ -54,12 +62,16 @@ class User(Base):
 
 class Profile(Base):
     __tablename__ = "profile"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_profile_user_id"),
+        UniqueConstraint("calendar_id", name="uq_profile_calendar_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
-    user_id: Mapped[str | None] = mapped_column(
+    user_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=True,
+        nullable=False,
         index=True,
     )
     degree: Mapped[str] = mapped_column(String(120), nullable=False, default="")
@@ -70,6 +82,10 @@ class Profile(Base):
     interests: Mapped[list] = mapped_column(JSONType, nullable=False, default=list)
     target_countries: Mapped[list] = mapped_column(JSONType, nullable=False, default=list)
     documents_ready: Mapped[list] = mapped_column(JSONType, nullable=False, default=list)
+    calendar_id: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    email_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     email_reminders_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
@@ -97,10 +113,10 @@ class Opportunity(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
-    user_id: Mapped[str | None] = mapped_column(
+    user_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=True,
+        nullable=False,
         index=True,
     )
     url: Mapped[str] = mapped_column(String(2048), nullable=False)
@@ -133,6 +149,12 @@ class Action(Base):
     __tablename__ = "action"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     opportunity_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("opportunity.id", ondelete="CASCADE"),
@@ -162,6 +184,12 @@ class RunLog(Base):
     __tablename__ = "run_log"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     trigger: Mapped[str] = mapped_column(
         String(16), nullable=False, default="scheduled", server_default="scheduled", index=True
     )
@@ -184,11 +212,12 @@ class RunLog(Base):
 
 
 class GroqUsage(Base):
-    """Persists daily Groq token usage so container restarts never reset the cap."""
+    """Persists daily Groq token usage per user and globally (`user_id == ''`)."""
 
     __tablename__ = "groq_usage"
 
     usage_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True, default="", server_default="")
     tokens_used: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
@@ -207,10 +236,11 @@ class EmailLog(Base):
     __tablename__ = "email_log"
     __table_args__ = (
         UniqueConstraint(
+            "user_id",
             "opportunity_id",
             "reminder_days",
             "deadline_date",
-            name="uq_email_log_opp_offset_deadline",
+            name="uq_email_log_user_opp_offset_deadline",
         ),
         CheckConstraint(
             "reminder_days IN (7, 3, 1)",
@@ -223,6 +253,12 @@ class EmailLog(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     opportunity_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("opportunity.id", ondelete="CASCADE"),
@@ -254,10 +290,10 @@ class Document(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
-    user_id: Mapped[str | None] = mapped_column(
+    user_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=True,
+        nullable=False,
         index=True,
     )
     doc_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -285,12 +321,21 @@ class Document(Base):
 
 
 class ProcessedEmail(Base):
-    """Tracks successfully processed forwarded emails by Message-ID."""
+    """Tracks successfully processed forwarded emails by (user_id, Message-ID)."""
 
     __tablename__ = "processed_email"
+    __table_args__ = (
+        UniqueConstraint("user_id", "message_id", name="uq_processed_email_user_message_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
-    message_id: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    message_id: Mapped[str] = mapped_column(String(512), nullable=False)
     subject: Mapped[str] = mapped_column(String(500), nullable=False, default="")
     sender: Mapped[str] = mapped_column(String(320), nullable=False, default="")
     outcome: Mapped[str] = mapped_column(String(32), nullable=False, default="added")

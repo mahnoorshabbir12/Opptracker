@@ -1,40 +1,34 @@
 from datetime import date
 import hashlib
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.auth import get_session_payload, require_auth
+from app.auth import get_current_user
+from app.bootstrap import get_or_create_profile
 from app.db import get_db
-from app.models import Opportunity, Profile, RunLog
-from app.routes.profile import get_or_create_profile
-
-
-def _session_user_id(request: Request) -> str | None:
-    payload = get_session_payload(request) or {}
-    uid = payload.get("user_id")
-    return str(uid) if uid else None
-
-
-def _scope_opps(query, user_id: str | None):
-    if user_id is None:
-        return query.filter(Opportunity.user_id.is_(None))
-    return query.filter(Opportunity.user_id == user_id)
+from app.models import Opportunity, Profile, RunLog, User
 from app.schemas import OpportunityCreateRequest, OpportunityPatchRequest, OpportunityResponse
 from app.services.extractor import (
     DailyBudgetExhaustedError,
+    consume_daily_groq_tokens,
+    estimate_tokens,
     extract_opportunity_from_text,
     fetch_public_page,
     strip_html_to_main_text,
 )
-from app.services.pipeline import check_readiness, compute_days_left, evaluate_opportunity
+from app.services.document_service import (
+    evaluate_documents_readiness,
+    get_user_document_metadata,
+)
+from app.services.pipeline import compute_days_left, evaluate_opportunity
 from app.services.url_guard import UnsafeURLError
 
 router = APIRouter(
     prefix="/api",
     tags=["opportunities"],
-    dependencies=[Depends(require_auth)],
+    dependencies=[Depends(get_current_user)],
 )
 
 
@@ -51,10 +45,22 @@ def _profile_to_dict(profile: Profile) -> dict:
     }
 
 
-def _opp_to_response(opp: Opportunity, profile: Profile) -> OpportunityResponse:
+def _opp_to_response(
+    opp: Opportunity,
+    uploaded_docs: list[dict] | None = None,
+) -> OpportunityResponse:
     days_left = compute_days_left(opp.deadline)
     required_docs = list(opp.required_docs or [])
-    missing_docs = check_readiness(required_docs, list(profile.documents_ready or []))
+    readiness = evaluate_documents_readiness(
+        required_docs,
+        uploaded_docs or [],
+        eligibility_notes=str((opp.eligibility or {}).get("notes") or ""),
+    )
+    missing_docs = list(dict.fromkeys([
+        *readiness["missing"],
+        *readiness["unreadable"],
+        *readiness["expired"],
+    ]))
     if days_left is not None and days_left < 0:
         urgency = "closed"
     elif (days_left is not None and days_left <= 7) or missing_docs:
@@ -72,35 +78,49 @@ def _opp_to_response(opp: Opportunity, profile: Profile) -> OpportunityResponse:
         eligibility=dict(opp.eligibility or {}),
         required_docs=required_docs,
         missing_docs=missing_docs,
+        unreadable_docs=readiness["unreadable"],
+        expired_docs=readiness["expired"],
         fit=opp.fit,
         score=opp.score,
         urgency=urgency,
-        status=opp.status,
+        status=(
+            "needs_review"
+            if readiness["needs_review"] and opp.status == "new"
+            else opp.status
+        ),
         updated_at=opp.updated_at,
     )
 
 
 @router.get("/opportunities")
 def list_opportunities(
-    request: Request,
     status_filter: str | None = Query(default=None, alias="status"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    user_id = _session_user_id(request)
-    profile = get_or_create_profile(db, user_id=user_id)
-    query = _scope_opps(db.query(Opportunity), user_id)
+    profile = get_or_create_profile(db, current_user.id)
+    uploaded_docs = get_user_document_metadata(db, current_user.id)
+    query = db.query(Opportunity).filter(Opportunity.user_id == current_user.id)
     if status_filter:
         query = query.filter(Opportunity.status == status_filter)
     opps = query.order_by(Opportunity.score.desc().nullslast(), Opportunity.deadline.asc().nullslast()).all()
 
-    last_run = db.query(RunLog).order_by(RunLog.started_at.desc()).first()
+    last_run = (
+        db.query(RunLog)
+        .filter(RunLog.user_id == current_user.id)
+        .order_by(RunLog.started_at.desc())
+        .first()
+    )
     last_run_at = (
         (last_run.finished_at or last_run.started_at).isoformat() if last_run else None
     )
 
     return {
         "data": {
-            "items": [_opp_to_response(opp, profile).model_dump(mode="json") for opp in opps],
+            "items": [
+                _opp_to_response(opp, uploaded_docs).model_dump(mode="json")
+                for opp in opps
+            ],
             "last_run_at": last_run_at,
         }
     }
@@ -109,10 +129,9 @@ def list_opportunities(
 @router.post("/opportunities", status_code=status.HTTP_201_CREATED)
 def create_opportunity(
     payload: OpportunityCreateRequest,
-    request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    user_id = _session_user_id(request)
     raw_url = (payload.url or "").strip()
     raw_text = (payload.text or "").strip()
     if not raw_url and not raw_text:
@@ -121,7 +140,6 @@ def create_opportunity(
             detail="Provide either a listing URL or pasted listing text.",
         )
 
-    # Fetch webpage text when URL is provided without pasted text
     if raw_url and not raw_text:
         try:
             html = fetch_public_page(raw_url)
@@ -136,7 +154,11 @@ def create_opportunity(
 
     canonical_url = raw_url or f"pasted://{hashlib.sha256(raw_text.encode('utf-8')).hexdigest()[:16]}"
 
-    existing = _scope_opps(db.query(Opportunity).filter(Opportunity.url == canonical_url), user_id).first()
+    existing = (
+        db.query(Opportunity)
+        .filter(Opportunity.user_id == current_user.id, Opportunity.url == canonical_url)
+        .first()
+    )
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -144,6 +166,7 @@ def create_opportunity(
         )
 
     try:
+        consume_daily_groq_tokens(db, estimate_tokens(raw_text) + 600, user_id=current_user.id)
         extracted = extract_opportunity_from_text(text=raw_text, url=canonical_url)
     except DailyBudgetExhaustedError as exc:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
@@ -153,18 +176,19 @@ def create_opportunity(
             detail=f"Extraction failed: {exc}",
         ) from exc
 
-    profile = get_or_create_profile(db, user_id=user_id)
-    profile_dict = _profile_to_dict(profile)
+    profile = get_or_create_profile(db, current_user.id)
+    uploaded_docs = get_user_document_metadata(db, current_user.id)
     evaluated = evaluate_opportunity(
         deadline=extracted.deadline,
         eligibility_rules=extracted.eligibility.model_dump(mode="json"),
         required_docs=extracted.required_docs,
         opportunity_terms=extracted.skills_interests or [extracted.title, extracted.type],
-        profile=profile_dict,
+        profile=_profile_to_dict(profile),
+        uploaded_docs=uploaded_docs,
     )
 
     opp = Opportunity(
-        user_id=user_id,
+        user_id=current_user.id,
         url=canonical_url,
         title=extracted.title,
         type=extracted.type,
@@ -186,18 +210,21 @@ def create_opportunity(
         )
     db.refresh(opp)
 
-    return {"data": _opp_to_response(opp, profile).model_dump(mode="json")}
+    return {"data": _opp_to_response(opp, uploaded_docs).model_dump(mode="json")}
 
 
 @router.patch("/opportunities/{opp_id}")
 def patch_opportunity(
     opp_id: str,
     payload: OpportunityPatchRequest,
-    request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    user_id = _session_user_id(request)
-    opp = _scope_opps(db.query(Opportunity).filter(Opportunity.id == opp_id), user_id).first()
+    opp = (
+        db.query(Opportunity)
+        .filter(Opportunity.id == opp_id, Opportunity.user_id == current_user.id)
+        .first()
+    )
     if opp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
 
@@ -209,7 +236,8 @@ def patch_opportunity(
     if payload.status is not None:
         opp.status = payload.status
 
-    profile = get_or_create_profile(db, user_id=user_id)
+    profile = get_or_create_profile(db, current_user.id)
+    uploaded_docs = get_user_document_metadata(db, current_user.id)
     evaluated = evaluate_opportunity(
         deadline=opp.deadline,
         eligibility_rules=dict(opp.eligibility or {}),
@@ -217,6 +245,7 @@ def patch_opportunity(
         opportunity_terms=[opp.title, opp.type],
         profile=_profile_to_dict(profile),
         current_status=opp.status,
+        uploaded_docs=uploaded_docs,
     )
     opp.fit = evaluated["fit"]
     opp.score = evaluated["score"]
@@ -227,7 +256,7 @@ def patch_opportunity(
     if payload.status == "accepted" and opp.deadline is not None:
         from app.routes.actions import ensure_pending_action_for_opportunity
 
-        ensure_pending_action_for_opportunity(db, opp)
+        ensure_pending_action_for_opportunity(db, current_user, opp)
         db.commit()
     db.refresh(opp)
-    return {"data": _opp_to_response(opp, profile).model_dump(mode="json")}
+    return {"data": _opp_to_response(opp, uploaded_docs).model_dump(mode="json")}

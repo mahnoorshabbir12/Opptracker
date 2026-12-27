@@ -82,29 +82,64 @@ class TokenBudgetLimiter:
 shared_token_limiter = TokenBudgetLimiter()
 
 
-def consume_daily_groq_tokens(db, estimated_tokens: int, daily_limit: int = 200_000) -> int:
-    """Persist daily Groq token usage in Neon (`groq_usage` table).
+def consume_daily_groq_tokens(
+    db,
+    estimated_tokens: int,
+    daily_limit: int | None = None,
+    *,
+    user_id: str | None = None,
+) -> int:
+    """Persist daily Groq usage in `groq_usage` for both the user and the global cap.
 
-    Ensures container restarts never reset the daily token budget.
-    Raises DailyBudgetExhaustedError if adding `estimated_tokens` exceeds `daily_limit`.
+    `user_id == ""` is the global row. Ensures container restarts never reset either
+    budget and raises DailyBudgetExhaustedError before either cap is exceeded.
     """
     from datetime import datetime, timezone
+    from app.config import get_settings
     from app.models import GroqUsage
 
+    settings = get_settings()
+    global_limit = daily_limit or settings.global_daily_groq_tokens
     today = datetime.now(timezone.utc).date()
-    row = db.query(GroqUsage).filter(GroqUsage.usage_date == today).first()
-    current = row.tokens_used if row else 0
-    if current + estimated_tokens > daily_limit:
-        raise DailyBudgetExhaustedError(
-            f"Daily Groq token budget reached ({current}/{daily_limit})."
+    keys = [""] + ([user_id] if user_id else [])
+    rows = {
+        row.user_id: row
+        for row in db.query(GroqUsage)
+        .filter(GroqUsage.usage_date == today, GroqUsage.user_id.in_(keys))
+        .all()
+    }
+
+    for key in keys:
+        limit = (
+            global_limit
+            if key == ""
+            else settings.demo_daily_groq_tokens if _is_demo(db, user_id)
+            else settings.per_user_daily_groq_tokens
         )
-    if row is None:
-        row = GroqUsage(usage_date=today, tokens_used=estimated_tokens)
-        db.add(row)
-    else:
-        row.tokens_used = current + estimated_tokens
+        current = rows[key].tokens_used if key in rows else 0
+        if current + estimated_tokens > limit:
+            scope = "global" if key == "" else "per-user"
+            raise DailyBudgetExhaustedError(
+                f"Daily Groq token budget reached ({scope}: {current}/{limit})."
+            )
+
+    for key in keys:
+        row = rows.get(key)
+        if row is None:
+            db.add(GroqUsage(usage_date=today, user_id=key, tokens_used=estimated_tokens))
+        else:
+            row.tokens_used += estimated_tokens
     db.commit()
-    return row.tokens_used
+    return rows[""].tokens_used + estimated_tokens if "" in rows else estimated_tokens
+
+
+def _is_demo(db, user_id: str | None) -> bool:
+    if not user_id:
+        return False
+    from app.models import User
+
+    user = db.query(User).filter(User.id == user_id).first()
+    return bool(user and user.role == "demo")
 
 
 def estimate_tokens(text: str) -> int:
@@ -238,6 +273,9 @@ def extract_opportunity_from_text(
     )
 
     active_limiter = limiter or shared_token_limiter
+    # DB `consume_daily_groq_tokens` is authoritative for per-user/global daily caps;
+    # keep the in-memory rate limiter aligned with the configured global cap.
+    active_limiter.tokens_per_day = get_settings().global_daily_groq_tokens
     active_limiter.reserve(estimate_tokens(prompt) + 600)
 
     schema = ExtractedOpportunity.model_json_schema()

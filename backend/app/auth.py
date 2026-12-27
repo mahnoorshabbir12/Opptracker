@@ -1,5 +1,6 @@
 import base64
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
@@ -120,19 +121,19 @@ def verify_password_hash(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(derived, expected)
 
 
-def verify_password(candidate: str, expected: str) -> bool:
-    """Constant-time comparison to avoid timing side channels."""
-    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+def create_session_token(settings: Settings, user_id: str) -> str:
+    """Create a stateless HMAC-SHA256 signed session token: `<payload>.<sig>`.
 
-
-def create_session_token(settings: Settings, user_id: str | None = None) -> str:
-    """Create a stateless HMAC-SHA256 signed session token: `<payload>.<sig>`."""
+    `iat` lets password resets / account migrations invalidate every older session
+    without needing to rotate SESSION_SECRET (which is recommended too).
+    """
+    issued_at = int(time.time())
     payload: dict = {
         "authenticated": True,
-        "exp": int(time.time()) + settings.session_max_age_seconds,
+        "user_id": user_id,
+        "iat": issued_at,
+        "exp": issued_at + settings.session_max_age_seconds,
     }
-    if user_id is not None:
-        payload["user_id"] = user_id
     payload_b64 = _b64_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     signature = _sign(payload_b64, settings.session_secret)
     return f"{payload_b64}.{signature}"
@@ -165,7 +166,7 @@ def verify_session_token(token: str, settings: Settings) -> bool:
     return decode_session_token(token, settings) is not None
 
 
-def set_session_cookie(response: Response, settings: Settings, user_id: str | None = None) -> None:
+def set_session_cookie(response: Response, settings: Settings, user_id: str) -> None:
     token = create_session_token(settings, user_id=user_id)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
@@ -209,20 +210,33 @@ def require_auth(request: Request) -> None:
         )
 
 
+def _as_utc_ts(value: datetime | None) -> int:
+    if value is None:
+        return 0
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return int(value.timestamp())
+
+
 def get_current_user(request: Request, db: Session = Depends(get_db)):
-    """Return the authenticated User row for multi-user scoped endpoints."""
+    """Return the active authenticated User row; reject legacy/invalidated sessions."""
     from app.models import User
 
     payload = get_session_payload(request)
-    if not payload or not payload.get("user_id"):
+    if not payload or not payload.get("user_id") or not isinstance(payload.get("iat"), int):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
     user = db.query(User).filter(User.id == str(payload["user_id"])).first()
-    if user is None:
+    if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
+        )
+    if payload["iat"] < _as_utc_ts(user.session_valid_from):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session invalidated; please log in again",
         )
     return user

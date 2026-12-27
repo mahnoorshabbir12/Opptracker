@@ -85,8 +85,12 @@ def test_is_single_opportunity_listing_rejects_real_roundups_and_keeps_specific(
         assert ok is True, f"Should keep specific opportunity: {title}"
 
 
-def test_queries_target_2027_cycle():
+def test_queries_target_2027_cycle(db_session):
+    from tests.helpers import make_owner
+
+    owner = make_owner(db_session)
     profile = Profile(
+        user_id=owner.id,
         degree="BS Computer Science",
         semester=5,
         nationality="Pakistan",
@@ -101,7 +105,17 @@ def test_queries_target_2027_cycle():
 
 
 def test_execute_daily_run_skips_expired_and_roundups_and_keeps_missing_deadline_needs_review(db_session):
-    run = RunLog(started_at=datetime.now(timezone.utc), status="running", found=0, added=0, errors=[])
+    from tests.helpers import make_owner
+
+    owner = make_owner(db_session)
+    run = RunLog(
+        user_id=owner.id,
+        started_at=datetime.now(timezone.utc),
+        status="running",
+        found=0,
+        added=0,
+        errors=[],
+    )
     db_session.add(run)
     db_session.commit()
 
@@ -150,6 +164,7 @@ def test_execute_daily_run_skips_expired_and_roundups_and_keeps_missing_deadline
     finished = execute_daily_run(
         db_session,
         run.id,
+        user_id=owner.id,
         search_fn=fake_search,
         fetch_fn=fake_fetch,
         extract_fn=fake_extract,
@@ -204,12 +219,15 @@ def test_feed_xml_excluded():
 
 def test_deduplicate_eth_null_deadline_duplicates(db_session):
     from app.services.daily_runner import deduplicate_opportunities, normalize_programme_title
+    from tests.helpers import make_owner
 
+    owner = make_owner(db_session)
     t1 = "ETH Zurich Student Summer Research Fellowship 2027 — Paid Research in Switzerland"
     t2 = "ETH Student Summer Research Fellowship — Undergraduate in Computer Science"
     assert normalize_programme_title(t1) == normalize_programme_title(t2)
 
     o1 = Opportunity(
+        user_id=owner.id,
         url="https://yatramap.codeyatranp.com/opportunities/eth-zurich-ssrf-2027-summer-research",
         title=t1,
         type="research",
@@ -219,6 +237,7 @@ def test_deduplicate_eth_null_deadline_duplicates(db_session):
         status="needs_review",
     )
     o2 = Opportunity(
+        user_id=owner.id,
         url="https://wigsat.org/programs/eth-student-summer-research-fellowship",
         title=t2,
         type="research",
@@ -230,7 +249,7 @@ def test_deduplicate_eth_null_deadline_duplicates(db_session):
     db_session.add_all([o1, o2])
     db_session.commit()
 
-    merged = deduplicate_opportunities(db_session)
+    merged = deduplicate_opportunities(db_session, user_id=owner.id)
     assert merged == 1
     assert db_session.query(Opportunity).count() == 1
 

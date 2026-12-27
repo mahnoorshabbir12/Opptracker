@@ -49,6 +49,9 @@ def test_extract_safe_email_body_skips_attachments():
 
 
 def test_imap_reader_enforces_allowlist_ssrf_and_deduplicates_message_id(db_session):
+    from tests.helpers import make_owner
+
+    owner = make_owner(db_session)
     profile = {
         "degree": "BS Computer Science",
         "semester": 5,
@@ -94,6 +97,7 @@ def test_imap_reader_enforces_allowlist_ssrf_and_deduplicates_message_id(db_sess
     res1 = process_forwarded_emails(
         db_session,
         profile,
+        user_id=owner.id,
         fetch_fn=lambda: [raw_stranger, raw_allowed_ssrf],
         extract_fn=fake_extract,
         url_validator=fake_validator,
@@ -111,6 +115,7 @@ def test_imap_reader_enforces_allowlist_ssrf_and_deduplicates_message_id(db_sess
     res2 = process_forwarded_emails(
         db_session,
         profile,
+        user_id=owner.id,
         fetch_fn=lambda: [raw_allowed_ssrf],
         extract_fn=fake_extract,
         url_validator=fake_validator,
@@ -123,6 +128,9 @@ def test_imap_reader_enforces_allowlist_ssrf_and_deduplicates_message_id(db_sess
 
 
 def test_imap_reader_does_not_record_message_id_on_extraction_failure(db_session):
+    from tests.helpers import make_owner
+
+    owner = make_owner(db_session)
     profile = {"degree": "BS CS", "semester": 5, "cgpa": 3.5, "nationality": "Pakistan", "skills": [], "interests": [], "target_countries": [], "documents_ready": []}
     raw = _build_email(
         sender="me@gmail.com",
@@ -137,6 +145,7 @@ def test_imap_reader_does_not_record_message_id_on_extraction_failure(db_session
     res = process_forwarded_emails(
         db_session,
         profile,
+        user_id=owner.id,
         fetch_fn=lambda: [raw],
         extract_fn=boom,
         url_validator=lambda u: u,
@@ -215,4 +224,23 @@ def test_fetch_raw_messages_imap_searches_by_sender_and_uses_body_peek(monkeypat
     assert ("fetch", b"42", "(BODY.PEEK[])") in calls
     assert not any(c[0] == "search" and "ALL" in c[2] for c in calls)
     get_settings.cache_clear()
+
+
+def test_imap_reader_is_owner_only(db_session):
+    from tests.helpers import make_owner, make_user
+
+    make_owner(db_session)
+    other = make_user(db_session, email="other@example.com", password="other-password-1")
+    called = []
+    res = process_forwarded_emails(
+        db_session,
+        {},
+        user_id=other.id,
+        fetch_fn=lambda: called.append(True) or [],
+        allowed_senders={"me@gmail.com"},
+        enabled=True,
+    )
+    assert called == []
+    assert res["added"] == 0
+    assert "owner-only" in " ".join(res["errors"])
 

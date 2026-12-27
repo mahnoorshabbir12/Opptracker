@@ -20,9 +20,12 @@ def test_internal_daily_requires_cron_secret(client):
 
 def test_internal_daily_rejects_concurrent_run_and_recovers_stale_run(client, db_session, monkeypatch):
     import app.routes.internal as internal_routes
+    from tests.helpers import make_owner
+
+    make_owner(db_session)
 
     # Prevent background thread from writing to SQLite memory session after test triggers
-    monkeypatch.setattr(internal_routes, "_run_daily_in_background", lambda run_id: None)
+    monkeypatch.setattr(internal_routes, "_run_daily_in_background", lambda run_id, user_id: None)
 
     headers = {"X-Cron-Secret": "test-cron-secret"}
     first = client.post("/internal/daily", headers=headers)
@@ -47,7 +50,11 @@ def test_internal_daily_rejects_concurrent_run_and_recovers_stale_run(client, db
 
 
 def test_execute_daily_run_respects_caps_and_skips_known_urls(db_session):
+    from tests.helpers import make_owner
+
+    owner = make_owner(db_session)
     known = Opportunity(
+        user_id=owner.id,
         url="https://example.org/already-known",
         title="Existing Listing",
         type="internship",
@@ -55,7 +62,13 @@ def test_execute_daily_run_respects_caps_and_skips_known_urls(db_session):
         required_docs=[],
         status="new",
     )
-    run = RunLog(started_at=datetime.now(timezone.utc), found=0, added=0, errors=[])
+    run = RunLog(
+        user_id=owner.id,
+        started_at=datetime.now(timezone.utc),
+        found=0,
+        added=0,
+        errors=[],
+    )
     db_session.add_all([known, run])
     db_session.commit()
 
@@ -88,6 +101,7 @@ def test_execute_daily_run_respects_caps_and_skips_known_urls(db_session):
     finished = execute_daily_run(
         db_session,
         run.id,
+        user_id=owner.id,
         search_fn=fake_search,
         fetch_fn=fake_fetch,
         extract_fn=fake_extract,
@@ -118,12 +132,15 @@ def test_deduplicate_opportunities_keeps_official_url_and_preserves_action_event
 
     from app.models import Action
     from app.services.daily_runner import deduplicate_opportunities, normalize_programme_title
+    from tests.helpers import make_owner
 
+    owner = make_owner(db_session)
     t_blog = "CERN openlab Summer Student Programme 2027: How to Apply | ScholarshipClaude"
     t_official = "Applications open for the 2027 CERN openlab Summer Student Programme – CERN openlab"
     assert normalize_programme_title(t_blog) == normalize_programme_title(t_official)
 
     blog = Opportunity(
+        user_id=owner.id,
         url="https://scholarshipclaude.com/blog/cern-openlab-summer-student-programme-2027-how-to-apply",
         title=t_blog,
         type="internship",
@@ -133,6 +150,7 @@ def test_deduplicate_opportunities_keeps_official_url_and_preserves_action_event
         status="accepted",
     )
     official = Opportunity(
+        user_id=owner.id,
         url="https://openlab.cern/applications-open-for-the-2027-cern-openlab-summer-student-programme",
         title=t_official,
         type="internship",
@@ -145,6 +163,7 @@ def test_deduplicate_opportunities_keeps_official_url_and_preserves_action_event
     db_session.flush()
 
     action = Action(
+        user_id=owner.id,
         opportunity_id=blog.id,
         proposed_events=[{"summary": "Deadline", "date": "2027-01-21", "offset_days": 0}],
         note="Keep me",
@@ -154,7 +173,7 @@ def test_deduplicate_opportunities_keeps_official_url_and_preserves_action_event
     db_session.add(action)
     db_session.commit()
 
-    merged = deduplicate_opportunities(db_session)
+    merged = deduplicate_opportunities(db_session, user_id=owner.id)
     assert merged == 1
 
     remaining = db_session.query(Opportunity).all()

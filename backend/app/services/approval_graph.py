@@ -24,6 +24,7 @@ def build_pg_checkpointer_uri(database_url: str) -> str:
 
 
 class ApprovalState(TypedDict, total=False):
+    user_id: str
     action_id: str
     opportunity_id: str
     title: str
@@ -109,8 +110,15 @@ def build_approval_graph(checkpointer=None):
     return builder.compile(checkpointer=checkpointer or _MEMORY_CHECKPOINTER)
 
 
+def _assert_thread_owner(user_id: str, thread_id: str) -> None:
+    """LangGraph checkpoints are keyed by thread_id; enforce a user namespace on every call."""
+    if not thread_id.startswith(f"user-{user_id}:"):
+        raise PermissionError("LangGraph thread does not belong to this user.")
+
+
 def start_approval_thread(
     *,
+    user_id: str,
     thread_id: str,
     action_id: str,
     opportunity_id: str,
@@ -121,11 +129,13 @@ def start_approval_thread(
     note: str,
     checkpointer=None,
 ) -> dict[str, Any]:
+    _assert_thread_owner(user_id, thread_id)
     config = {"configurable": {"thread_id": thread_id}}
     with _open_checkpointer(checkpointer) as saver:
         graph = build_approval_graph(checkpointer=saver)
         return graph.invoke(
             {
+                "user_id": user_id,
                 "action_id": action_id,
                 "opportunity_id": opportunity_id,
                 "title": title,
@@ -140,12 +150,14 @@ def start_approval_thread(
 
 def resume_approval_thread(
     *,
+    user_id: str,
     thread_id: str,
     decision: str,
     note: str | None = None,
     proposed_events: list[dict[str, Any]] | None = None,
     checkpointer=None,
 ) -> dict[str, Any]:
+    _assert_thread_owner(user_id, thread_id)
     config = {"configurable": {"thread_id": thread_id}}
     payload: dict[str, Any] = {"decision": decision}
     if note is not None:

@@ -4,14 +4,20 @@ from pathlib import Path
 
 # Configure deterministic test environment before importing app modules.
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
-os.environ.setdefault("APP_PASSWORD", "test-secret-pass")
+os.environ["OWNER_EMAIL"] = "owner@opptracker.test"
+os.environ["OWNER_PASSWORD"] = "owner-test-pass-123"
+os.environ["DEMO_EMAIL"] = "demo@opptracker.app"
+os.environ["DEMO_PASSWORD"] = "demo-test-pass-123"
 os.environ.setdefault("SESSION_SECRET", "test-session-signing-key-32bytes!!")
 os.environ.setdefault("CRON_SECRET", "test-cron-secret")
 os.environ.setdefault("COOKIE_SECURE", "false")
 os.environ.setdefault("ENVIRONMENT", "test")
 os.environ["IMAP_ALLOWED_SENDERS"] = ""
 os.environ["RESEND_API_KEY"] = ""
-os.environ["ALERT_EMAIL"] = ""
+os.environ["ALERT_EMAIL"] = "owner@opptracker.test"
+os.environ["RESEND_FROM"] = "onboarding@resend.dev"
+os.environ["RESEND_DOMAIN_VERIFIED"] = "false"
+os.environ["CALENDAR_ID"] = ""
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:

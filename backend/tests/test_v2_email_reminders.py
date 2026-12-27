@@ -12,10 +12,24 @@ from app.services.email_service import (
     send_due_email_reminders,
     send_email_via_resend,
 )
+from tests.helpers import make_owner, make_user
 
 
-def _setup_profile_and_opp(db, *, enabled=True, email="me@example.com", status="accepted", action_state="approved", days_left=3):
+def _setup_profile_and_opp(
+    db,
+    *,
+    user=None,
+    enabled=True,
+    email="me@example.com",
+    status="accepted",
+    action_state="approved",
+    days_left=3,
+):
+    from tests.helpers import make_owner
+
+    owner = user or make_owner(db)
     prof = Profile(
+        user_id=owner.id,
         degree="BS CS",
         semester=5,
         nationality="Pakistan",
@@ -23,12 +37,14 @@ def _setup_profile_and_opp(db, *, enabled=True, email="me@example.com", status="
         interests=[],
         target_countries=[],
         documents_ready=[],
+        email_verified=True,
         email_reminders_enabled=enabled,
         reminder_email=email,
     )
     deadline = date(2026, 12, 25) + timedelta(days=days_left)
     opp = Opportunity(
-        url=f"https://openlab.cern/test-{days_left}-{status}",
+        user_id=owner.id,
+        url=f"https://openlab.cern/test-{owner.id[:8]}-{days_left}-{status}",
         title="CERN Summer Test",
         type="internship",
         deadline=deadline,
@@ -39,6 +55,7 @@ def _setup_profile_and_opp(db, *, enabled=True, email="me@example.com", status="
     db.add_all([prof, opp])
     db.flush()
     action = Action(
+        user_id=owner.id,
         opportunity_id=opp.id,
         proposed_events=[],
         note="Submit CV",
@@ -96,6 +113,38 @@ def test_reminders_respect_opt_out_status_and_deduplicate(db_session, monkeypatc
     log = db_session.query(EmailLog).first()
     assert log.status == "sent"
     assert log.provider_message_id == "re_msg_123"
+    get_settings.cache_clear()
+
+
+def test_non_owner_reminders_disabled_until_custom_domain_verified(db_session, monkeypatch):
+    monkeypatch.setenv("ALERT_EMAIL", "me@example.com")
+    monkeypatch.setenv("RESEND_DOMAIN_VERIFIED", "false")
+    get_settings.cache_clear()
+
+    other = make_user(db_session, email="other@example.com", password="other-password")
+    _setup_profile_and_opp(db_session, user=other, enabled=True, email="other@example.com", days_left=3)
+
+    sent = []
+    res = send_due_email_reminders(
+        db_session,
+        today=date(2026, 12, 25),
+        sender_fn=lambda **kw: sent.append(kw) or "re_disabled",
+    )
+    assert res["sent"] == 0
+    assert sent == []
+    assert db_session.query(EmailLog).count() == 0
+
+    monkeypatch.setenv("RESEND_FROM", "reminders@opptracker.example")
+    monkeypatch.setenv("RESEND_DOMAIN_VERIFIED", "true")
+    get_settings.cache_clear()
+    res2 = send_due_email_reminders(
+        db_session,
+        today=date(2026, 12, 25),
+        sender_fn=lambda **kw: sent.append(kw) or "re_ok",
+    )
+    assert res2["sent"] == 1
+    assert sent[0]["recipient"] == "other@example.com"
+    assert sent[0]["user_id"] == other.id
     get_settings.cache_clear()
 
 

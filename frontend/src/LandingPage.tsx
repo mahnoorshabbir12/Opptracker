@@ -2,7 +2,6 @@ import { ReactNode, useEffect, useRef, useState } from "react";
 
 interface LandingPageProps {
   onLogin: () => void;
-  onSignup: () => void;
 }
 
 function BrandMark({ size = "sm" }: { size?: "sm" | "md" }) {
@@ -104,7 +103,7 @@ const FEATURES = [
   {
     tag: "Controls",
     title: "Search now with fair quotas",
-    body: "Trigger a fresh search anytime with a 1-hour cooldown, live status updates, and shared daily budgets persisted in Postgres.",
+    body: "Trigger a fresh search with a 1-hour cooldown, live status updates, and per-user plus global daily budgets persisted in Postgres.",
   },
   {
     tag: "Readiness",
@@ -119,19 +118,19 @@ const FEATURES = [
   {
     tag: "Reminders",
     title: "Opt-in email alerts",
-    body: "Turn on email reminders in your profile to receive 7, 3, and 1-day alerts only for accepted and approved items via Resend HTTP API with idempotency keys.",
+    body: "Verified users receive 7, 3, and 1-day alerts only to their own email for accepted and approved items via Resend with idempotency keys. Non-owner reminders stay off until a sending domain is verified.",
   },
   {
     tag: "Inbox",
-    title: "Forwarded-only IMAP reader",
-    body: "Connect a dedicated inbox using server-side FROM allowlist search and BODY.PEEK[] so unrelated mail is never downloaded, read, moved, or deleted.",
+    title: "Owner-only IMAP reader",
+    body: "Forwarded-email reading is restricted to the owner workspace and stays disabled by default, using server-side FROM allowlist search and BODY.PEEK[].",
   },
 ];
 
 const FAQS = [
   {
     q: "Will OppTracker ever apply for me or send emails to anyone else?",
-    a: "Never. It only tracks deadlines, ranks opportunities, and sends reminders strictly to your own opted-in email address and your approved calendar.",
+    a: "Never. It tracks deadlines, ranks opportunities, and sends reminders strictly to your own verified email address (when enabled) and your assigned calendar.",
   },
   {
     q: "Are my PDF documents sent to Groq or any AI model?",
@@ -143,11 +142,11 @@ const FAQS = [
   },
   {
     q: "Is my shortlist private from other accounts?",
-    a: "Yes. Every registered user gets an isolated workspace with scrypt-hashed passwords and per-user scoping across profile, shortlist, approvals, and uploaded documents.",
+    a: "Yes. Accounts are provisioned by the workspace owner with scrypt-hashed passwords, and every profile, shortlist, approval, document, and run history record is scoped to that account on the server.",
   },
 ];
 
-export default function LandingPage({ onLogin, onSignup }: LandingPageProps) {
+export default function LandingPage({ onLogin }: LandingPageProps) {
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
   return (
@@ -181,16 +180,9 @@ export default function LandingPage({ onLogin, onSignup }: LandingPageProps) {
             <button
               type="button"
               onClick={onLogin}
-              className="rounded-lg border border-orange-200 bg-white px-3.5 py-1.5 text-sm font-semibold text-orange-700 transition hover:bg-orange-50"
-            >
-              Log in
-            </button>
-            <button
-              type="button"
-              onClick={onSignup}
               className="rounded-lg bg-gradient-to-r from-orange-500 to-orange-600 px-3.5 py-1.5 text-sm font-semibold text-white shadow-sm shadow-orange-200 transition hover:from-orange-600 hover:to-orange-700"
             >
-              Sign up
+              Log in
             </button>
           </div>
         </div>
@@ -236,17 +228,10 @@ export default function LandingPage({ onLogin, onSignup }: LandingPageProps) {
               <div className="animate-fade-up delay-300 mt-8 flex flex-wrap items-center gap-3">
                 <button
                   type="button"
-                  onClick={onSignup}
+                  onClick={onLogin}
                   className="rounded-xl bg-gradient-to-r from-orange-500 to-orange-600 px-6 py-3 text-sm font-semibold text-white shadow-md shadow-orange-200 transition hover:-translate-y-0.5 hover:from-orange-600 hover:to-orange-700"
                 >
-                  Create free account
-                </button>
-                <button
-                  type="button"
-                  onClick={onLogin}
-                  className="rounded-xl border border-stone-300 bg-white px-6 py-3 text-sm font-semibold text-stone-800 transition hover:-translate-y-0.5 hover:border-orange-300 hover:bg-orange-50/60 hover:text-orange-700"
-                >
-                  Log in
+                  Log in to your workspace
                 </button>
                 <a
                   href="#how-it-works"
@@ -257,7 +242,7 @@ export default function LandingPage({ onLogin, onSignup }: LandingPageProps) {
               </div>
 
               <p className="animate-fade-up delay-300 mt-4 text-xs text-stone-500">
-                Private workspace per account · Approval-first reminders · Zero auto-applying
+                Accounts provided by the owner · Isolated workspace per account · Approval-first reminders
               </p>
             </div>
 
@@ -519,20 +504,13 @@ export default function LandingPage({ onLogin, onSignup }: LandingPageProps) {
               Ready to organize your 2027 applications?
             </h2>
             <p className="mx-auto mt-3 max-w-xl text-sm text-orange-50 sm:text-base">
-              Create your private workspace in seconds and start tracking deadlines with confidence.
+              Sign in to your private workspace and start tracking deadlines with confidence.
             </p>
             <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={onSignup}
-                className="rounded-xl bg-white px-6 py-3 text-sm font-bold text-orange-600 shadow-sm transition hover:-translate-y-0.5 hover:bg-orange-50"
-              >
-                Create free account
-              </button>
-              <button
-                type="button"
                 onClick={onLogin}
-                className="rounded-xl border border-white/50 bg-white/10 px-6 py-3 text-sm font-semibold text-white backdrop-blur-xs transition hover:-translate-y-0.5 hover:bg-white/20"
+                className="rounded-xl bg-white px-6 py-3 text-sm font-bold text-orange-600 shadow-sm transition hover:-translate-y-0.5 hover:bg-orange-50"
               >
                 Log in
               </button>
