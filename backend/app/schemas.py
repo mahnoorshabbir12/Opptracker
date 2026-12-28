@@ -121,6 +121,11 @@ class OpportunityPatchRequest(BaseModel):
     status: Literal["accepted", "skipped", "needs_review", "new", "closed"] | None = None
     deadline: date | None = None
     clear_deadline: bool = False
+    is_favorite: bool | None = None
+    application_stage: Literal[
+        "not_started", "preparing", "submitted", "interview", "decision_received"
+    ] | None = None
+    notes: str | None = Field(default=None, max_length=2000)
 
 
 class OpportunityResponse(BaseModel):
@@ -139,6 +144,9 @@ class OpportunityResponse(BaseModel):
     score: float | None = None
     urgency: str | None = None
     status: str
+    is_favorite: bool = False
+    application_stage: str = "not_started"
+    notes: str = ""
     updated_at: datetime | None = None
 
 

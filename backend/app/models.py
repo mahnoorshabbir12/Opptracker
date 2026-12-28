@@ -128,6 +128,11 @@ class Opportunity(Base):
     fit: Mapped[float | None] = mapped_column(Float, nullable=True)
     score: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="new", index=True)
+    is_favorite: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    application_stage: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_started", server_default="not_started"
+    )
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now, server_default=func.now()
     )

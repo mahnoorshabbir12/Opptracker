@@ -74,6 +74,9 @@ def _opp_to_response(
             if readiness["needs_review"] and opp.status == "new"
             else opp.status
         ),
+        is_favorite=bool(opp.is_favorite),
+        application_stage=opp.application_stage,
+        notes=opp.notes or "",
         updated_at=opp.updated_at,
     )
 
@@ -225,6 +228,9 @@ def patch_opportunity(
         "required_docs": list(opp.required_docs or []),
         "opportunity_terms": [opp.title, opp.type],
         "current_status": updated_status,
+        "is_favorite": opp.is_favorite if payload.is_favorite is None else payload.is_favorite,
+        "application_stage": payload.application_stage or opp.application_stage,
+        "notes": opp.notes if payload.notes is None else payload.notes,
     }
     run_candidate_graph(
         db,

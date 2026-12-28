@@ -57,6 +57,13 @@ export interface DocumentItem {
   updated_at?: string | null;
 }
 
+export type ApplicationStage =
+  | "not_started"
+  | "preparing"
+  | "submitted"
+  | "interview"
+  | "decision_received";
+
 export interface Opportunity {
   id: string;
   url: string;
@@ -73,6 +80,9 @@ export interface Opportunity {
   score: number | null;
   urgency: string | null;
   status: "new" | "needs_review" | "accepted" | "skipped" | "closed";
+  is_favorite: boolean;
+  application_stage: ApplicationStage;
+  notes: string;
   updated_at?: string | null;
 }
 
@@ -155,7 +165,14 @@ export const api = {
     }),
   patchOpportunity: (
     id: string,
-    payload: { status?: Opportunity["status"]; deadline?: string; clear_deadline?: boolean }
+    payload: {
+      status?: Opportunity["status"];
+      deadline?: string;
+      clear_deadline?: boolean;
+      is_favorite?: boolean;
+      application_stage?: ApplicationStage;
+      notes?: string;
+    }
   ) =>
     apiRequest<Opportunity>(`/api/opportunities/${id}`, {
       method: "PATCH",

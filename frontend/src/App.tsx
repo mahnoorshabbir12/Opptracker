@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActionItem,
+  ApplicationStage,
   AdminAccount,
   AuthUser,
   DocumentItem,
@@ -14,8 +15,16 @@ import LandingPage from "./LandingPage";
 type AuthState = "loading" | "unauthenticated" | "authenticated";
 type AuthView = "landing" | "login";
 type Tab = "shortlist" | "approvals" | "add" | "profile" | "accounts";
-type ShortlistFilter = "all" | "due-soon" | "missing-docs" | "accepted";
+type ShortlistFilter = "all" | "due-soon" | "missing-docs" | "accepted" | "favorites";
 type ShortlistSort = "recommended" | "deadline" | "score" | "recent";
+
+const APPLICATION_STAGES: { value: ApplicationStage; label: string }[] = [
+  { value: "not_started", label: "Not started" },
+  { value: "preparing", label: "Preparing" },
+  { value: "submitted", label: "Submitted" },
+  { value: "interview", label: "Interview" },
+  { value: "decision_received", label: "Decision received" },
+];
 
 function csvToList(value: string): string[] {
   return value
@@ -145,6 +154,7 @@ export default function App() {
   const [shortlistQuery, setShortlistQuery] = useState("");
   const [shortlistFilter, setShortlistFilter] = useState<ShortlistFilter>("all");
   const [shortlistSort, setShortlistSort] = useState<ShortlistSort>("recommended");
+  const [opportunityNotes, setOpportunityNotes] = useState<Record<string, string>>({});
 
   // Owner-only account management
   const [adminAccounts, setAdminAccounts] = useState<AdminAccount[]>([]);
@@ -189,6 +199,13 @@ export default function App() {
 
     if (oppRes.status === "fulfilled") {
       setOpportunities(oppRes.value.items);
+      setOpportunityNotes((previous) => {
+        const next = { ...previous };
+        for (const item of oppRes.value.items) {
+          if (!(item.id in next)) next[item.id] = item.notes ?? "";
+        }
+        return next;
+      });
       setLastRunAt(oppRes.value.last_run_at);
     } else {
       setDataError(
@@ -335,7 +352,8 @@ export default function App() {
         shortlistFilter === "all" ||
         (shortlistFilter === "due-soon" && opportunity.days_left !== null && opportunity.days_left >= 0 && opportunity.days_left <= 7) ||
         (shortlistFilter === "missing-docs" && (opportunity.missing_docs.length + opportunity.unreadable_docs.length + opportunity.expired_docs.length > 0)) ||
-        (shortlistFilter === "accepted" && opportunity.status === "accepted");
+        (shortlistFilter === "accepted" && opportunity.status === "accepted") ||
+        (shortlistFilter === "favorites" && opportunity.is_favorite);
       return matchesSearch && matchesFilter;
     });
 
@@ -361,6 +379,7 @@ export default function App() {
       dueSoon: tracked.filter((opportunity) => opportunity.days_left !== null && opportunity.days_left >= 0 && opportunity.days_left <= 7).length,
       missingDocs: tracked.filter((opportunity) => opportunity.missing_docs.length + opportunity.unreadable_docs.length + opportunity.expired_docs.length > 0).length,
       accepted: opportunities.filter((opportunity) => opportunity.status === "accepted").length,
+      favorites: opportunities.filter((opportunity) => opportunity.is_favorite).length,
     };
   }, [opportunities]);
 
@@ -393,6 +412,7 @@ export default function App() {
     await api.logout();
     setCurrentUser(null);
     setOpportunities([]);
+    setOpportunityNotes({});
     setActions([]);
     setDocuments([]);
     setProfile(null);
@@ -412,6 +432,74 @@ export default function App() {
     } catch (err) {
       flash("err", err instanceof Error ? err.message : "Update failed");
     }
+  }
+
+  async function handleFavoriteToggle(opp: Opportunity) {
+    try {
+      const updated = await api.patchOpportunity(opp.id, { is_favorite: !opp.is_favorite });
+      setOpportunities((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      flash("ok", updated.is_favorite ? "Added to saved opportunities." : "Removed from saved opportunities.");
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : "Could not update saved opportunities");
+    }
+  }
+
+  async function handleApplicationStageChange(opp: Opportunity, application_stage: ApplicationStage) {
+    try {
+      const updated = await api.patchOpportunity(opp.id, { application_stage });
+      setOpportunities((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      const label = APPLICATION_STAGES.find((stage) => stage.value === application_stage)?.label;
+      flash("ok", `Application stage: ${label}.`);
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : "Could not update application stage");
+    }
+  }
+
+  async function handleSaveOpportunityNotes(opp: Opportunity) {
+    const notes = opportunityNotes[opp.id] ?? opp.notes ?? "";
+    if (notes.length > 2000) {
+      flash("err", "Notes must be 2,000 characters or fewer.");
+      return;
+    }
+    try {
+      const updated = await api.patchOpportunity(opp.id, { notes });
+      setOpportunities((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      setOpportunityNotes((prev) => ({ ...prev, [opp.id]: updated.notes }));
+      flash("ok", "Personal notes saved.");
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : "Could not save notes");
+    }
+  }
+
+  function handleExportCsv() {
+    const csvCell = (value: string | number | boolean | null | undefined) => {
+      let cell = String(value ?? "");
+      if (/^[\u0000-\u0020]*[=+\-@]/.test(cell)) cell = `'${cell}`;
+      return `"${cell.replace(/"/g, '""')}"`;
+    };
+    const rows: (string | number | boolean | null | undefined)[][] = [
+      ["Title", "Type", "Deadline", "Days left", "Score", "Status", "Application stage", "Saved", "Link", "Personal notes"],
+      ...opportunities.map((opp) => [
+        opp.title,
+        opp.type,
+        opp.deadline,
+        opp.days_left,
+        opp.score,
+        opp.status,
+        APPLICATION_STAGES.find((stage) => stage.value === opp.application_stage)?.label ?? opp.application_stage,
+        opp.is_favorite,
+        opp.url,
+        opp.notes,
+      ]),
+    ];
+    const csv = `\uFEFF${rows.map((row) => row.map(csvCell).join(",")).join("\r\n")}`;
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `opptracker-shortlist-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    flash("ok", `Exported ${opportunities.length} opportunities to CSV.`);
   }
 
   async function handleSaveDeadline(oppId: string) {
@@ -440,6 +528,7 @@ export default function App() {
         text: listingText.trim() || undefined,
       });
       setOpportunities((prev) => [created, ...prev]);
+      setOpportunityNotes((prev) => ({ ...prev, [created.id]: created.notes ?? "" }));
       setListingUrl("");
       setListingText("");
       setTab("shortlist");
@@ -766,6 +855,50 @@ export default function App() {
             </p>
           )}
 
+          {opp.status === "accepted" && (
+            <label className="mt-3 inline-flex flex-wrap items-center gap-2 text-xs font-medium text-stone-600">
+              Application stage
+              <select
+                aria-label={`Application stage for ${opp.title}`}
+                value={opp.application_stage}
+                onChange={(event) => handleApplicationStageChange(opp, event.target.value as ApplicationStage)}
+                className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 outline-none focus:border-orange-400 focus:ring-2 focus:ring-orange-100"
+              >
+                {APPLICATION_STAGES.map((stage) => (
+                  <option key={stage.value} value={stage.value}>{stage.label}</option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          <details className="mt-3 rounded-xl border border-stone-200 bg-stone-50/60 px-3 py-2">
+            <summary className="cursor-pointer text-xs font-semibold text-stone-700">
+              Personal notes{opp.notes ? " · saved" : ""}
+            </summary>
+            <textarea
+              rows={3}
+              maxLength={2000}
+              value={opportunityNotes[opp.id] ?? opp.notes ?? ""}
+              onChange={(event) => setOpportunityNotes((prev) => ({ ...prev, [opp.id]: event.target.value }))}
+              placeholder="Track contacts, questions, or next steps…"
+              aria-label={`Personal notes for ${opp.title}`}
+              className="mt-2 w-full rounded-lg border border-stone-200 bg-white px-3 py-2 text-xs text-stone-800 outline-none focus:border-orange-400 focus:ring-2 focus:ring-orange-100"
+            />
+            <div className="mt-1 flex items-center justify-between gap-2">
+              <span className="text-[10px] text-stone-400">
+                {(opportunityNotes[opp.id] ?? opp.notes ?? "").length}/2000
+              </span>
+              <button
+                type="button"
+                disabled={(opportunityNotes[opp.id] ?? opp.notes ?? "") === (opp.notes ?? "")}
+                onClick={() => handleSaveOpportunityNotes(opp)}
+                className="rounded-md bg-stone-800 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-stone-700 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Save notes
+              </button>
+            </div>
+          </details>
+
           {editingDeadlineId === opp.id && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <input
@@ -794,6 +927,19 @@ export default function App() {
       </div>
 
       <div className="flex shrink-0 flex-wrap gap-2 sm:justify-end">
+        <button
+          type="button"
+          aria-label={opp.is_favorite ? `Remove ${opp.title} from saved` : `Save ${opp.title}`}
+          aria-pressed={opp.is_favorite}
+          onClick={() => handleFavoriteToggle(opp)}
+          className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+            opp.is_favorite
+              ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
+              : "border-stone-200 bg-white text-stone-600 hover:border-amber-200 hover:bg-amber-50"
+          }`}
+        >
+          {opp.is_favorite ? "★ Saved" : "☆ Save"}
+        </button>
         <button
           type="button"
           onClick={() => {
@@ -1005,12 +1151,13 @@ export default function App() {
                   </div>
                   <span className="text-[11px] font-medium text-stone-400">Select a tile to filter</span>
                 </div>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
                   {([
                     { key: "all", label: "Tracked", count: shortlistStats.tracked },
                     { key: "due-soon", label: "Due in 7 days", count: shortlistStats.dueSoon },
                     { key: "missing-docs", label: "Document gaps", count: shortlistStats.missingDocs },
                     { key: "accepted", label: "Accepted", count: shortlistStats.accepted },
+                    { key: "favorites", label: "Saved", count: shortlistStats.favorites },
                   ] as const).map((item) => (
                     <button
                       key={item.key}
@@ -1028,7 +1175,7 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-                <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_190px]">
+                <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_190px_auto]">
                   <label className="sr-only" htmlFor="shortlist-search">Search opportunities</label>
                   <input
                     id="shortlist-search"
@@ -1050,6 +1197,13 @@ export default function App() {
                     <option value="score">Sort: Best match</option>
                     <option value="recent">Sort: Recently updated</option>
                   </select>
+                  <button
+                    type="button"
+                    onClick={handleExportCsv}
+                    className="rounded-xl border border-orange-200 bg-orange-50 px-4 py-2.5 text-sm font-semibold text-orange-800 transition hover:bg-orange-100"
+                  >
+                    Export CSV
+                  </button>
                 </div>
               </section>
             )}

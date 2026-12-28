@@ -10,6 +10,7 @@ OppTracker helps university students track internships, scholarships, research p
 - PDF uploads stored in Postgres. Scanned PDFs remain usable; corrupt, protected, and expired files are flagged. PDF content is never sent to the language model.
 - Approval-gated Google Calendar events and opt-in deadline reminders through Resend.
 - Optional forwarded-only Gmail reading through IMAP. It stays disabled unless `IMAP_ENABLED=true` and an allowed-sender list is configured.
+- Saved opportunities, application-stage tracking, private notes, and CSV shortlist export.
 
 ## Discovery workflow
 

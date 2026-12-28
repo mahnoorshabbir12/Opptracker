@@ -437,6 +437,11 @@ class ActionAgent:
             opportunity.deadline = candidate["deadline"]
             opportunity.eligibility = candidate["eligibility_rules"]
             opportunity.required_docs = candidate["required_docs"]
+            opportunity.is_favorite = bool(candidate.get("is_favorite", opportunity.is_favorite))
+            opportunity.application_stage = candidate.get(
+                "application_stage", opportunity.application_stage
+            )
+            opportunity.notes = candidate.get("notes", opportunity.notes or "")
         else:
             opportunity = Opportunity(
                 user_id=self.context.user_id,
