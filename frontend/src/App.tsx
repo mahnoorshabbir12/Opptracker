@@ -26,6 +26,12 @@ const APPLICATION_STAGES: { value: ApplicationStage; label: string }[] = [
   { value: "decision_received", label: "Decision received" },
 ];
 
+const SEARCH_TIPS = [
+  "Save strong matches with ☆ Save and find them under Saved.",
+  "Accepted opportunities can track your progress from preparation to decision.",
+  "Use Fix deadline if an official listing changes its application date.",
+];
+
 function csvToList(value: string): string[] {
   return value
     .split(",")
@@ -88,6 +94,48 @@ function DaysBadge({ daysLeft }: { daysLeft: number | null }) {
   );
 }
 
+function formatDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const remainder = safe % 60;
+  return hours > 0
+    ? `${hours}h ${String(minutes).padStart(2, "0")}m`
+    : `${minutes}m ${String(remainder).padStart(2, "0")}s`;
+}
+
+function PreparationTimer({
+  opportunity,
+  onStart,
+  onStop,
+}: {
+  opportunity: Opportunity;
+  onStart: (opportunity: Opportunity) => void;
+  onStop: (opportunity: Opportunity) => void;
+}) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!opportunity.preparation_started_at) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [opportunity.preparation_started_at]);
+  const startedAt = opportunity.preparation_started_at
+    ? new Date(opportunity.preparation_started_at).getTime()
+    : null;
+  const elapsed = opportunity.preparation_seconds + (startedAt ? Math.max(0, Math.floor((now - startedAt) / 1000)) : 0);
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-orange-100 bg-orange-50/50 px-3 py-2">
+      <span className="text-xs font-semibold tabular-nums text-stone-700">Prep time · {formatDuration(elapsed)}</span>
+      {startedAt ? (
+        <button type="button" onClick={() => onStop(opportunity)} className="rounded-lg bg-stone-800 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-stone-700">Pause timer</button>
+      ) : (
+        <button type="button" onClick={() => onStart(opportunity)} className="rounded-lg border border-orange-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-orange-800 hover:bg-orange-50">Start timer</button>
+      )}
+      <span className="text-[10px] text-stone-500">Saved to your preparation history</span>
+    </div>
+  );
+}
+
 const inputClass =
   "w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 placeholder:text-stone-400 outline-none transition focus:border-orange-500 focus:ring-2 focus:ring-orange-100";
 
@@ -128,6 +176,7 @@ export default function App() {
   // v2: Search now state
   const [searchStatus, setSearchStatus] = useState<SearchRunStatus | null>(null);
   const [startingSearch, setStartingSearch] = useState(false);
+  const [searchTipIndex, setSearchTipIndex] = useState(0);
 
   // Loading & error states (never disguise fetch failures as empty lists)
   const [dataLoading, setDataLoading] = useState(false);
@@ -328,6 +377,17 @@ export default function App() {
   }, [authState, searchStatus?.status, searchStatus?.cooldown_seconds, lastKnownAdded, refreshOpportunities]);
 
   useEffect(() => {
+    if (searchStatus?.status !== "running") {
+      setSearchTipIndex(0);
+      return;
+    }
+    const interval = window.setInterval(() => {
+      setSearchTipIndex((index) => (index + 1) % SEARCH_TIPS.length);
+    }, 4500);
+    return () => window.clearInterval(interval);
+  }, [searchStatus?.status]);
+
+  useEffect(() => {
     api
       .authStatus()
       .then((res) => {
@@ -469,6 +529,34 @@ export default function App() {
     } catch (err) {
       flash("err", err instanceof Error ? err.message : "Could not save notes");
     }
+  }
+
+  async function handlePreparationTimer(opp: Opportunity, action: "start" | "stop") {
+    try {
+      const updated = action === "start"
+        ? await api.startPreparation(opp.id)
+        : await api.stopPreparation(opp.id);
+      setOpportunities((prev) => prev.map((item) => item.id === updated.id ? updated : item));
+    } catch (err) {
+      flash("err", err instanceof Error ? err.message : "Could not update preparation timer");
+    }
+  }
+
+  function openEmailDraft(opp: Opportunity) {
+    const subject = `Application question: ${opp.title}`;
+    const body = [
+      "Hello,",
+      "",
+      `I am preparing an application for ${opp.title}.`,
+      opp.deadline ? `The listed deadline is ${opp.deadline}.` : "",
+      `Opportunity details: ${opp.url}`,
+      "",
+      "Could you please clarify the application requirements and any questions I have listed below?",
+      "",
+      "Thank you,",
+    ].filter(Boolean).join("\n");
+    const composeUrl = `https://mail.google.com/mail/?view=cm&fs=1&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+    window.open(composeUrl, "_blank", "noopener,noreferrer");
   }
 
   function handleExportCsv() {
@@ -846,6 +934,11 @@ export default function App() {
               </span>
             )}
           </p>
+          {opp.source_checked_at && (
+            <p className="mt-1 text-[11px] text-emerald-700">
+              Source re-checked {new Date(opp.source_checked_at).toLocaleDateString()} · verify details at the source before applying.
+            </p>
+          )}
           {(opp.unreadable_docs.length > 0 || opp.expired_docs.length > 0) && (
             <p className="mt-1 text-xs font-medium text-red-700">
               {[
@@ -869,6 +962,14 @@ export default function App() {
                 ))}
               </select>
             </label>
+          )}
+
+          {opp.status === "accepted" && (
+            <PreparationTimer
+              opportunity={opp}
+              onStart={(item) => void handlePreparationTimer(item, "start")}
+              onStop={(item) => void handlePreparationTimer(item, "stop")}
+            />
           )}
 
           <details className="mt-3 rounded-xl border border-stone-200 bg-stone-50/60 px-3 py-2">
@@ -927,6 +1028,15 @@ export default function App() {
       </div>
 
       <div className="flex shrink-0 flex-wrap gap-2 sm:justify-end">
+        {opp.status === "accepted" && (
+          <button
+            type="button"
+            onClick={() => openEmailDraft(opp)}
+            className="rounded-lg border border-orange-200 bg-white px-3 py-1.5 text-xs font-semibold text-orange-800 transition hover:bg-orange-50"
+          >
+            Draft email
+          </button>
+        )}
         <button
           type="button"
           aria-label={opp.is_favorite ? `Remove ${opp.title} from saved` : `Save ${opp.title}`}
@@ -971,6 +1081,9 @@ export default function App() {
       </div>
     </article>
   );
+
+  const searchesStarted = searchStatus?.run?.searches_used ?? 0;
+  const searchProgress = Math.min(94, Math.max(8, (searchesStarted / 8) * 94));
 
   return (
     <div className="min-h-screen bg-[#fffaf5]">
@@ -1063,19 +1176,44 @@ export default function App() {
         {searchStatus?.status === "running" && (
           <div
             role="status"
-            className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-900"
+            className="mb-5 overflow-hidden rounded-2xl border border-orange-200 bg-gradient-to-br from-orange-50 via-white to-amber-50 shadow-sm shadow-orange-950/[0.03]"
           >
-            <div className="flex items-center gap-2.5">
-              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-orange-500" />
-              <span className="font-semibold">Search in progress…</span>
-              <span className="text-orange-800">
-                {searchStatus.run?.searches_used ?? 0} queries ·{" "}
-                {searchStatus.run?.found ?? 0} found · {searchStatus.run?.added ?? 0} added
-              </span>
+            <div className="flex flex-wrap items-start gap-4 p-4 sm:p-5">
+              <div className="relative mt-1 flex h-12 w-12 shrink-0 items-center justify-center" aria-hidden="true">
+                <span className="absolute inset-0 rounded-full border border-orange-300/70 animate-ping motion-reduce:animate-none" />
+                <span className="absolute inset-1 rounded-full border-2 border-orange-100 border-t-orange-600 animate-spin motion-reduce:animate-none" />
+                <span className="h-2.5 w-2.5 rounded-full bg-orange-600 shadow-sm shadow-orange-400" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-bold text-stone-900">Finding opportunities that fit</h2>
+                  <span className="rounded-full border border-orange-200 bg-white/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-orange-700">
+                    Live discovery
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-stone-600">
+                  Searching current listings, checking fit, and adding matches as they pass review.
+                </p>
+                <div className="mt-3 h-2 overflow-hidden rounded-full bg-orange-100" role="progressbar" aria-label="Search query progress" aria-valuemin={0} aria-valuemax={8} aria-valuenow={Math.min(searchesStarted, 8)} aria-valuetext={`${searchesStarted} of 8 searches started`}>
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-orange-400 via-orange-500 to-amber-500 transition-[width] duration-700 ease-out motion-reduce:transition-none"
+                    style={{ width: `${searchProgress}%` }}
+                  />
+                </div>
+                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-stone-600">
+                  <span><strong className="text-stone-900">{searchesStarted}</strong> searches started</span>
+                  <span><strong className="text-stone-900">{searchStatus.run?.found ?? 0}</strong> listings found</span>
+                  <span><strong className="text-stone-900">{searchStatus.run?.added ?? 0}</strong> added to shortlist</span>
+                </div>
+              </div>
             </div>
-            <span className="text-xs text-orange-700">
-              Existing listings stay visible below
-            </span>
+            <div className="flex items-start gap-2 border-t border-orange-100 bg-white/60 px-4 py-2.5 text-xs text-stone-600 sm:px-5">
+              <span className="font-bold text-orange-600" aria-hidden="true">✦</span>
+              <p key={searchTipIndex}>
+                {SEARCH_TIPS[searchTipIndex]}
+              </p>
+              <span className="ml-auto shrink-0 text-[10px] font-medium text-stone-400">New matches appear below</span>
+            </div>
           </div>
         )}
 

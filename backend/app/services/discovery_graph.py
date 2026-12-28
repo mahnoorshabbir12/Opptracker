@@ -10,7 +10,7 @@ the scanner, and Google Calendar remains gated by the user's later approval.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import logging
 from typing import Any, Callable, TypedDict
 
@@ -26,6 +26,7 @@ from app.services.document_service import (
 )
 from app.services.extractor import (
     DailyBudgetExhaustedError,
+    check_vague_eligibility,
     estimate_tokens,
     fetch_public_page,
     extract_opportunity_from_text,
@@ -300,10 +301,25 @@ class EligibilityFilterAgent:
                 "candidate_index": state.get("candidate_index", 0) + 1,
             }
 
+        def vague_checker(*, notes: str, profile: dict[str, Any]) -> str:
+            if not get_settings().groq_api_key:
+                return "unclear"
+            try:
+                consume_daily_groq_tokens(
+                    self.context.db,
+                    estimate_tokens(notes[:3000]) + 300,
+                    user_id=self.context.user_id,
+                )
+                return check_vague_eligibility(notes, profile)
+            except Exception as exc:
+                logger.info("Vague eligibility check deferred to student review: %s", exc)
+                return "unclear"
+
         result = check_eligibility(
             eligibility_rules=candidate["eligibility_rules"],
             profile=state["profile"],
             title=candidate["title"],
+            vague_llm_checker=vague_checker,
         )
         update = {
             "candidate": candidate,
@@ -313,11 +329,7 @@ class EligibilityFilterAgent:
                 "reasons": result.reasons,
             },
         }
-        keep_for_explicit_user_decision = candidate.get("current_status") in {
-            "accepted",
-            "skipped",
-        }
-        if not result.eligible and not self.context.target_opportunity_id and not keep_for_explicit_user_decision:
+        if not result.eligible:
             update["candidate_index"] = state.get("candidate_index", 0) + 1
         return update
 
@@ -442,6 +454,11 @@ class ActionAgent:
                 "application_stage", opportunity.application_stage
             )
             opportunity.notes = candidate.get("notes", opportunity.notes or "")
+            opportunity.preparation_seconds = int(
+                candidate.get("preparation_seconds", opportunity.preparation_seconds or 0)
+            )
+            if candidate.get("source_checked_at") is not None:
+                opportunity.source_checked_at = candidate["source_checked_at"]
         else:
             opportunity = Opportunity(
                 user_id=self.context.user_id,
@@ -454,6 +471,7 @@ class ActionAgent:
                 fit=state["fit"],
                 score=state["score"],
                 status=state["status"],
+                source_checked_at=datetime.now(timezone.utc),
             )
             db.add(opportunity)
         opportunity.fit = state["fit"]
@@ -527,6 +545,73 @@ class FollowUpLearningAgent:
         accepted_count = sum(1 for opportunity in opportunities if opportunity.status == "accepted")
         skipped_count = sum(1 for opportunity in opportunities if opportunity.status == "skipped")
         learning_nudge = compute_learning_nudge(accepted_count, skipped_count)
+        today = date.today()
+        source_candidates = (
+            db.query(Opportunity)
+            .filter(
+                Opportunity.user_id == user_id,
+                Opportunity.deadline.is_not(None),
+                Opportunity.deadline >= today,
+                Opportunity.deadline <= today + timedelta(days=7),
+                Opportunity.url.like("http%"),
+            )
+            .order_by(Opportunity.deadline.asc())
+            .limit(12)
+            .all()
+        )
+        checked_count = 0
+        for opportunity in source_candidates:
+            checked_at = opportunity.source_checked_at
+            if checked_at is not None:
+                if checked_at.tzinfo is None:
+                    checked_at = checked_at.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - checked_at < timedelta(hours=20):
+                    continue
+            try:
+                page = self.context.fetch_fn(opportunity.url)
+                text = strip_html_to_main_text(page)
+                token_estimate = estimate_tokens(text) + 600
+                consume_daily_groq_tokens(db, token_estimate, user_id=user_id)
+                extracted = self.context.extract_fn(text=text, url=opportunity.url)
+                refreshed_candidate = {
+                    "url": opportunity.url,
+                    "title": extracted.title,
+                    "type": extracted.type,
+                    "deadline": extracted.deadline,
+                    "eligibility_rules": extracted.eligibility.model_dump(mode="json"),
+                    "required_docs": list(extracted.required_docs),
+                    "opportunity_terms": list(extracted.skills_interests or [extracted.title, extracted.type]),
+                    "current_status": opportunity.status,
+                    "is_favorite": opportunity.is_favorite,
+                    "application_stage": opportunity.application_stage,
+                    "notes": opportunity.notes,
+                    "preparation_seconds": opportunity.preparation_seconds,
+                    "source_checked_at": datetime.now(timezone.utc),
+                }
+                refreshed_state = run_candidate_graph(
+                    db,
+                    user_id=user_id,
+                    candidate=refreshed_candidate,
+                    target_opportunity_id=opportunity.id,
+                )
+                if not refreshed_state.get("eligibility", {}).get("eligible", True):
+                    db.refresh(opportunity)
+                    opportunity.deadline = extracted.deadline
+                    opportunity.eligibility = extracted.eligibility.model_dump(mode="json")
+                    opportunity.required_docs = list(extracted.required_docs)
+                    if opportunity.status not in {"accepted", "skipped"}:
+                        opportunity.status = "closed"
+                    opportunity.source_checked_at = datetime.now(timezone.utc)
+                    db.commit()
+                checked_count += 1
+            except DailyBudgetExhaustedError as exc:
+                errors.append(str(exc))
+                break
+            except Exception as exc:
+                opportunity.source_checked_at = datetime.now(timezone.utc)
+                db.commit()
+                errors.append(f"Source re-check failed ({opportunity.title[:50]}): {exc}")
+
         _refresh_existing_opportunities(
             db,
             state["profile"],
@@ -548,6 +633,7 @@ class FollowUpLearningAgent:
             "found": int(state.get("found", 0)),
             "added": int(state.get("added", 0)),
             "searches_used": int(state.get("searches_used", 0)),
+            "sources_rechecked": checked_count,
         }
 
 

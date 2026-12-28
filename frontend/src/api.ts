@@ -83,6 +83,9 @@ export interface Opportunity {
   is_favorite: boolean;
   application_stage: ApplicationStage;
   notes: string;
+  preparation_seconds: number;
+  preparation_started_at: string | null;
+  source_checked_at: string | null;
   updated_at?: string | null;
 }
 
@@ -172,12 +175,17 @@ export const api = {
       is_favorite?: boolean;
       application_stage?: ApplicationStage;
       notes?: string;
+      preparation_seconds?: number;
     }
   ) =>
     apiRequest<Opportunity>(`/api/opportunities/${id}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  startPreparation: (id: string) =>
+    apiRequest<Opportunity>(`/api/opportunities/${id}/preparation/start`, { method: "POST" }),
+  stopPreparation: (id: string) =>
+    apiRequest<Opportunity>(`/api/opportunities/${id}/preparation/stop`, { method: "POST" }),
 
   listActions: () => apiRequest<{ items: ActionItem[] }>("/api/actions"),
   decideAction: (

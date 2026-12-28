@@ -11,12 +11,17 @@ OppTracker helps university students track internships, scholarships, research p
 - Approval-gated Google Calendar events and opt-in deadline reminders through Resend.
 - Optional forwarded-only Gmail reading through IMAP. It stays disabled unless `IMAP_ENABLED=true` and an allowed-sender list is configured.
 - Saved opportunities, application-stage tracking, private notes, and CSV shortlist export.
+- A persistent preparation timer for accepted opportunities, plus prefilled Gmail compose drafts that the student reviews and sends themselves.
+- Due-soon source refreshes during daily follow-up; listings within seven days are re-fetched and re-extracted at most once per 20 hours.
+- Ambiguous eligibility notes are checked with Groq using only degree, semester, CGPA, and nationality. If the model or token budget is unavailable, the item remains marked for student review.
 
 ## Discovery workflow
 
 Search runs use a LangGraph coordinator with seven specialist nodes: opportunity scanner, eligibility filter, priority scoring, document readiness, decision, action, and follow-up/learning. The coordinator routes each extracted listing through those nodes, then refreshes existing opportunities and reminders. The scanner owns Tavily search and Groq extraction; the later nodes apply the rule-based checks and write eligible results to the database.
 
 Calendar approval is a separate LangGraph interrupt/resume workflow. The action node does not create calendar events during discovery: a student first accepts an opportunity, reviews the proposed events, and then approves them.
+
+The tracker exports CSV for spreadsheet import. Direct Sheets/Notion synchronization and phone push notifications are not configured; they need additional provider credentials or a push delivery service. Email deadline reminders continue through Resend when configured and enabled.
 
 ## Local setup
 

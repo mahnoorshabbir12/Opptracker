@@ -126,6 +126,7 @@ class OpportunityPatchRequest(BaseModel):
         "not_started", "preparing", "submitted", "interview", "decision_received"
     ] | None = None
     notes: str | None = Field(default=None, max_length=2000)
+    preparation_seconds: int | None = Field(default=None, ge=0, le=10_000_000)
 
 
 class OpportunityResponse(BaseModel):
@@ -147,6 +148,9 @@ class OpportunityResponse(BaseModel):
     is_favorite: bool = False
     application_stage: str = "not_started"
     notes: str = ""
+    preparation_seconds: int = 0
+    preparation_started_at: datetime | None = None
+    source_checked_at: datetime | None = None
     updated_at: datetime | None = None
 
 

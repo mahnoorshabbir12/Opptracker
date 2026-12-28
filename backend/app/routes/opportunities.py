@@ -1,4 +1,5 @@
 import hashlib
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -77,6 +78,9 @@ def _opp_to_response(
         is_favorite=bool(opp.is_favorite),
         application_stage=opp.application_stage,
         notes=opp.notes or "",
+        preparation_seconds=int(opp.preparation_seconds or 0),
+        preparation_started_at=opp.preparation_started_at,
+        source_checked_at=opp.source_checked_at,
         updated_at=opp.updated_at,
     )
 
@@ -201,6 +205,47 @@ def create_opportunity(
     return {"data": _opp_to_response(opp, uploaded_docs).model_dump(mode="json")}
 
 
+@router.post("/opportunities/{opp_id}/preparation/start")
+def start_preparation_timer(
+    opp_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    opp = db.query(Opportunity).filter(
+        Opportunity.id == opp_id, Opportunity.user_id == current_user.id
+    ).first()
+    if opp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
+    if opp.preparation_started_at is None:
+        opp.preparation_started_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(opp)
+    return {"data": _opp_to_response(opp, get_user_document_metadata(db, current_user.id)).model_dump(mode="json")}
+
+
+@router.post("/opportunities/{opp_id}/preparation/stop")
+def stop_preparation_timer(
+    opp_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    opp = db.query(Opportunity).filter(
+        Opportunity.id == opp_id, Opportunity.user_id == current_user.id
+    ).first()
+    if opp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
+    if opp.preparation_started_at is not None:
+        started_at = opp.preparation_started_at
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=timezone.utc)
+        elapsed = max(0, int((datetime.now(timezone.utc) - started_at).total_seconds()))
+        opp.preparation_seconds = int(opp.preparation_seconds or 0) + elapsed
+        opp.preparation_started_at = None
+        db.commit()
+        db.refresh(opp)
+    return {"data": _opp_to_response(opp, get_user_document_metadata(db, current_user.id)).model_dump(mode="json")}
+
+
 @router.patch("/opportunities/{opp_id}")
 def patch_opportunity(
     opp_id: str,
@@ -215,6 +260,11 @@ def patch_opportunity(
     )
     if opp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Opportunity not found")
+
+    if payload.status in {"accepted", "skipped"} and payload.status != opp.status:
+        # User feedback marks this source for an immediate next-run re-check.
+        opp.source_checked_at = None
+        db.commit()
 
     updated_deadline = None if payload.clear_deadline else payload.deadline or opp.deadline
     updated_status = payload.status or opp.status
@@ -231,6 +281,11 @@ def patch_opportunity(
         "is_favorite": opp.is_favorite if payload.is_favorite is None else payload.is_favorite,
         "application_stage": payload.application_stage or opp.application_stage,
         "notes": opp.notes if payload.notes is None else payload.notes,
+        "preparation_seconds": (
+            opp.preparation_seconds
+            if payload.preparation_seconds is None
+            else payload.preparation_seconds
+        ),
     }
     run_candidate_graph(
         db,
